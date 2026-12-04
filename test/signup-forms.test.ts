@@ -294,6 +294,26 @@ describe("sign-ups from a site's server", () => {
 			permission: "full",
 		});
 		expect((await signup(form.id, `t-${uid()}@cliente.test`, theirs)).status).toBe(404);
+		// A key kept to another domain doesn't reach a form that sends from this one.
+		const elsewhere = await db
+			.insert(schema.domains)
+			.values({
+				id: `dom_${uid()}`,
+				organization_id: org.id,
+				name: `otro-${uid()}.test`,
+				dkim_tokens: [],
+				region: "us-east-1",
+				created_at: new Date().toISOString(),
+			})
+			.returning()
+			.get();
+		const { token: narrow } = await createKey({
+			organizationId: org.id,
+			name: "narrow",
+			permission: "sending",
+			domainId: elsewhere.id,
+		});
+		expect((await signup(form.id, `v-${uid()}@cliente.test`, narrow)).status).toBe(404);
 		// Without a key, nothing.
 		expect((await signup(form.id, `u-${uid()}@cliente.test`, "mr_bad")).status).toBe(401);
 	});

@@ -1067,6 +1067,12 @@ const formRoutes: [string, RegExp, Handler][] = [
 		async (req, auth, p) => {
 			const brands = auth.brandId ? [auth.brandId] : await brandIds(auth.organizationId);
 			const x = await getForm(brands, p.id as string);
+			// A key kept to one domain signs up only to forms that send from it.
+			if (auth.domainId) {
+				const d = await domainOf(auth, auth.domainId);
+				const from = (/<([^>]+)>/.exec(x.from)?.[1] ?? x.from).trim().toLowerCase();
+				if (!from.endsWith(`@${d.name.toLowerCase()}`)) throw notFound("Sign-up form");
+			}
 			const v = z
 				.object({
 					email: z.string().max(320),
