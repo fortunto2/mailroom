@@ -308,21 +308,199 @@ export async function handleChat(request: Request, now = Date.now()): Promise<Re
 				return json({ conversations }, { headers });
 			}
 			case "GET articles": {
-				// The help center's answers to what the visitor wrote (before a person answers).
-				const q = (url.searchParams.get("q") ?? "").slice(0, 500);
-				const { searchArticles, articleUrl } = await import("./help-center");
+				// The help center's answers to what the visitor wrote or searched in the Help tab.
+				const q = (url.searchParams.get("q") ?? "").trim().slice(0, 500);
+				const lang = (url.searchParams.get("lang") ?? "").trim().toLowerCase() || null;
+				const record = url.searchParams.get("record") === "1";
+				const max = Math.min(
+					Math.max(Number(url.searchParams.get("limit")) || (record ? 3 : 10), 1),
+					12,
+				);
+				const { searchArticles, listArticles, helpCenterOf, articleUrl, localizeArticle } =
+					await import("./help-center");
+				if (!q) {
+					const [center, rows] = await Promise.all([
+						helpCenterOf(w.inbox.organization_id),
+						listArticles([w.inbox.organization_id], { status: "published" }),
+					]);
+					return json(
+						{
+							articles: rows.slice(0, max).map((raw) => {
+								const a = localizeArticle(raw, lang);
+								return {
+									id: a.id,
+									title: a.title,
+									category: a.category,
+									description: a.description,
+									text: a.text.slice(0, 6000),
+									url: articleUrl(center, raw, lang),
+								};
+							}),
+						},
+						{ headers },
+					);
+				}
 				const { center, results } = await searchArticles(w.inbox.organization_id, q, {
-					limit: 3,
-					gap: url.searchParams.get("record") === "1" ? "chat" : undefined,
+					limit: max,
+					gap: record ? "chat" : undefined,
+					lang,
 					now,
 				});
 				return json(
 					{
 						articles: results.map((a) => ({
+							id: a.id,
 							title: a.title,
+							category: a.category,
 							description: a.description,
-							url: articleUrl(center, a),
+							text: a.text.slice(0, 6000),
+							url: articleUrl(center, a, lang),
 						})),
+					},
+					{ headers },
+				);
+			}
+			case "GET updates": {
+				// Published web newsletter/broadcast updates for the widget's "News / Changelog" tab.
+				const { and, desc, eq, inArray } = await import("drizzle-orm");
+				const { db, schema } = await import("./db");
+				const { webUrl } = await import("./newsletters");
+				const rows = await db
+					.select({
+						id: schema.broadcasts.id,
+						subject: schema.broadcasts.subject,
+						preview_text: schema.broadcasts.preview_text,
+						slug: schema.broadcasts.slug,
+						newsletter_id: schema.broadcasts.newsletter_id,
+						completed_at: schema.broadcasts.completed_at,
+						created_at: schema.broadcasts.created_at,
+					})
+					.from(schema.broadcasts)
+					.where(
+						and(
+							eq(schema.broadcasts.organization_id, w.inbox.organization_id),
+							eq(schema.broadcasts.status, "sent"),
+							eq(schema.broadcasts.web, true),
+						),
+					)
+					.orderBy(
+						desc(schema.broadcasts.completed_at),
+						desc(schema.broadcasts.created_at),
+					)
+					.limit(10);
+				const ids = rows.map((r) => r.id);
+				const reacts = ids.length
+					? await db
+							.select()
+							.from(schema.changelogReactions)
+							.where(inArray(schema.changelogReactions.broadcast_id, ids))
+					: [];
+				const reactMap = new Map<string, Record<string, number>>();
+				for (const r of reacts) {
+					const bag = reactMap.get(r.broadcast_id) ?? {};
+					bag[r.emoji] = r.count;
+					reactMap.set(r.broadcast_id, bag);
+				}
+				const { activeOutageBanner } = await import("./status-page");
+				const activeIncident = await activeOutageBanner(w.inbox.organization_id).catch(
+					() => null,
+				);
+				return json(
+					{
+						active_incident: activeIncident,
+						updates: rows.map((r) => ({
+							id: r.id,
+							title: r.subject,
+							summary: r.preview_text,
+							published_at: r.completed_at ?? r.created_at,
+							url: webUrl({ id: r.id, slug: r.slug, web: true }, null),
+							reactions: reactMap.get(r.id) ?? {},
+						})),
+					},
+					{ headers },
+				);
+			}
+			case "POST context": {
+				const chat = await need(key, request);
+				const body = (await readJson(request)) as {
+					page?: string;
+					title?: string;
+					browser?: string;
+					os?: string;
+					timezone?: string;
+					viewport?: string;
+				};
+				const at = new Date(now).toISOString();
+				const prev = chat.conversation.visitor_context ?? {};
+				const prevTrail = Array.isArray(prev.trail) ? prev.trail : [];
+				const page =
+					typeof body.page === "string" ? body.page.trim().slice(0, 500) : prev.page;
+				const title =
+					typeof body.title === "string" ? body.title.trim().slice(0, 160) : prev.title;
+				const nextTrail =
+					page && prevTrail[prevTrail.length - 1]?.path !== page
+						? [...prevTrail, { path: page, title, at }].slice(-12)
+						: prevTrail;
+				const nextCtx = {
+					...prev,
+					...(page ? { page } : {}),
+					...(title ? { title } : {}),
+					trail: nextTrail,
+					...(typeof body.browser === "string"
+						? { browser: body.browser.slice(0, 60) }
+						: {}),
+					...(typeof body.os === "string" ? { os: body.os.slice(0, 60) } : {}),
+					...(typeof body.timezone === "string"
+						? { timezone: body.timezone.slice(0, 60) }
+						: {}),
+					...(typeof body.viewport === "string"
+						? { viewport: body.viewport.slice(0, 40) }
+						: {}),
+					updated_at: at,
+				};
+				await db
+					.update(schema.conversations)
+					.set({ visitor_context: nextCtx, ...(page ? { page_url: page } : {}) })
+					.where(eq(schema.conversations.id, chat.conversation.id));
+				return json({ ok: true }, { headers });
+			}
+			case "POST react": {
+				const body = (await readJson(request)) as { id?: string; emoji?: string };
+				const ALLOWED = new Set(["🎉", "❤️", "🔥", "👍"]);
+				if (!body.id || !body.emoji || !ALLOWED.has(body.emoji))
+					return fail(422, "invalid_reaction", "Pick a valid reaction", headers);
+				const { and, eq, sql } = await import("drizzle-orm");
+				const { db, schema } = await import("./db");
+				const exists = await db
+					.select({ id: schema.broadcasts.id })
+					.from(schema.broadcasts)
+					.where(
+						and(
+							eq(schema.broadcasts.id, body.id),
+							eq(schema.broadcasts.organization_id, w.inbox.organization_id),
+							eq(schema.broadcasts.web, true),
+						),
+					)
+					.get();
+				if (!exists) return fail(404, "not_found", "Update not found", headers);
+				await db
+					.insert(schema.changelogReactions)
+					.values({ broadcast_id: body.id, emoji: body.emoji, count: 1 })
+					.onConflictDoUpdate({
+						target: [
+							schema.changelogReactions.broadcast_id,
+							schema.changelogReactions.emoji,
+						],
+						set: { count: sql`${schema.changelogReactions.count} + 1` },
+					});
+				const rows = await db
+					.select()
+					.from(schema.changelogReactions)
+					.where(eq(schema.changelogReactions.broadcast_id, body.id));
+				return json(
+					{
+						id: body.id,
+						reactions: Object.fromEntries(rows.map((r) => [r.emoji, r.count])),
 					},
 					{ headers },
 				);
@@ -373,7 +551,7 @@ export async function handleChat(request: Request, now = Date.now()): Promise<Re
  * and presence; the team's own messages still go through the server functions.
  */
 export async function handleTeamLive(request: Request): Promise<Response> {
-	const id = /^\/chat-live\/([0-9a-f-]{36})$/.exec(new URL(request.url).pathname)?.[1];
+	const id = /^\/chat-live\/([A-Za-z0-9_-]{1,64})$/.exec(new URL(request.url).pathname)?.[1];
 	if (!id) return new Response("Not found", { status: 404 });
 	if (request.headers.get("upgrade")?.toLowerCase() !== "websocket")
 		return new Response("Expected a WebSocket", { status: 426 });

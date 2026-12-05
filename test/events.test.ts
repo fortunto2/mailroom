@@ -1,5 +1,6 @@
+import { env } from "cloudflare:workers";
 import { and, eq } from "drizzle-orm";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { db, schema } from "@/server/db";
 import { handleSns } from "@/server/events";
 import { dailyStats, listEmails } from "@/server/queries";
@@ -284,6 +285,57 @@ describe("SES events", () => {
 		expect(stats.totals.clicked).toBe(1);
 	});
 
+	it("counts delivery once per email even when SES sends multiple Delivery events (e.g. CC)", async () => {
+		const org = await seedOrg();
+		fakeOutside();
+		const [r] = await createEmails(org.id, [
+			parseSend({
+				from: `a@${org.domain}`,
+				to: ["first@gmail.com"],
+				cc: ["second@outlook.com"],
+				subject: "s",
+				text: "t",
+			}),
+		]);
+		const saved = await row(r?.id as string);
+		const e = { id: saved?.id as string, messageId: saved?.message_id as string };
+		fakeOutside();
+		await handleSns(await snsNotification({ eventType: "Send", mail: mail(e) }));
+		await handleSns(
+			await snsNotification({
+				eventType: "Delivery",
+				mail: mail(e),
+				delivery: {
+					timestamp: "2026-12-31T23:30:05.000-06:00",
+					recipients: ["first@gmail.com"],
+				},
+			}),
+		);
+		await handleSns(
+			await snsNotification({
+				eventType: "Delivery",
+				mail: mail(e),
+				delivery: {
+					timestamp: "2026-12-31T23:30:08.000-06:00",
+					recipients: ["second@outlook.com"],
+				},
+			}),
+		);
+		const stats = await dailyStats(org.id, 3, Date.parse("2027-01-01T12:00:00Z"));
+		expect(stats.totals.sent).toBe(1);
+		expect(stats.totals.delivered).toBe(1);
+		const byDomain = await dailyStats(org.id, 3, Date.parse("2027-01-01T12:00:00Z"), {
+			domain: org.domain,
+		});
+		expect(byDomain.totals.delivered).toBe(1);
+		const providers = await db
+			.select()
+			.from(schema.providerStats)
+			.where(eq(schema.providerStats.organization_id, org.id));
+		const deliveredAcrossProviders = providers.reduce((sum, p) => sum + p.delivered, 0);
+		expect(deliveredAcrossProviders).toBe(1);
+	});
+
 	it("records an email sent over SMTP from its first event, by its configuration set", async () => {
 		const org = await seedOrg();
 		fakeOutside();
@@ -368,5 +420,93 @@ describe("SES events", () => {
 		expect(again.every((r) => r === "duplicate")).toBe(true);
 		const stats = await dailyStats(org.id, 400, Date.parse("2027-01-01T12:00:00Z"));
 		expect(stats.series.find((d) => d.day === "2026-12-31")?.delivered).toBe(150);
+	});
+
+	it("retries applySesEvent when D1 drops the connection before committing the batch", async () => {
+		const org = await seedOrg();
+		const e = await sentEmail(org);
+		fakeOutside();
+		const delivery = await snsNotification({
+			eventType: "Delivery",
+			mail: mail(e),
+			delivery: { timestamp: "2026-12-31T23:30:05.000-06:00", recipients: [e.to] },
+		});
+		const real = env.DB as D1Database;
+		const origBatch = real.batch.bind(real);
+		let calls = 0;
+		const spy = vi.spyOn(real, "batch").mockImplementation(async (stmts) => {
+			if (calls++ === 0) throw new Error("D1_ERROR: Network connection lost.");
+			return origBatch(stmts);
+		});
+		try {
+			expect(await handleSns(delivery)).toBe("applied");
+		} finally {
+			spy.mockRestore();
+		}
+		expect(calls).toBe(2);
+		expect((await row(e.id))?.status).toBe("delivered");
+		const events = await db
+			.select({ id: schema.emailEvents.id })
+			.from(schema.emailEvents)
+			.where(eq(schema.emailEvents.email_id, e.id));
+		expect(events).toHaveLength(1);
+		const stats = await dailyStats(org.id, 3, Date.parse("2027-01-01T12:00:00Z"));
+		expect(stats.series.find((d) => d.day === "2026-12-31")?.delivered).toBe(1);
+	});
+
+	it("does not double-count when D1 drops the connection after committing the batch", async () => {
+		const org = await seedOrg();
+		const e = await sentEmail(org);
+		fakeOutside();
+		const open = await snsNotification({
+			eventType: "Open",
+			mail: mail(e),
+			open: { timestamp: "2026-12-31T23:40:00.000-06:00" },
+		});
+		const real = env.DB as D1Database;
+		const origBatch = real.batch.bind(real);
+		let calls = 0;
+		const spy = vi.spyOn(real, "batch").mockImplementation(async (stmts) => {
+			if (calls++ === 0) {
+				// First attempt commits in D1, then the connection drops before the response returns.
+				await origBatch(stmts);
+				throw new Error("D1_ERROR: Network connection lost.");
+			}
+			return origBatch(stmts);
+		});
+		try {
+			expect(await handleSns(open)).toBe("duplicate");
+		} finally {
+			spy.mockRestore();
+		}
+		expect(calls).toBe(2);
+		const r = await row(e.id);
+		expect(r?.open_count).toBe(1);
+		expect(r?.opened_at).toBe("2026-12-31T23:40:00.000-06:00");
+		const stats = await dailyStats(org.id, 3, Date.parse("2027-01-01T12:00:00Z"));
+		expect(stats.series.find((d) => d.day === "2026-12-31")?.opened).toBe(1);
+	});
+
+	it("does not retry or swallow non-transient D1 errors during applySesEvent", async () => {
+		const org = await seedOrg();
+		const e = await sentEmail(org);
+		fakeOutside();
+		const delivery = await snsNotification({
+			eventType: "Delivery",
+			mail: mail(e),
+			delivery: { timestamp: "2026-12-31T23:30:05.000-06:00", recipients: [e.to] },
+		});
+		const real = env.DB as D1Database;
+		let calls = 0;
+		const spy = vi.spyOn(real, "batch").mockImplementation(async () => {
+			calls++;
+			throw new Error("D1_ERROR: disk full");
+		});
+		try {
+			await expect(handleSns(delivery)).rejects.toThrow(/disk full/);
+		} finally {
+			spy.mockRestore();
+		}
+		expect(calls).toBe(1);
 	});
 });

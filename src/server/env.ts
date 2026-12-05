@@ -56,7 +56,7 @@ export interface MailroomEnv {
 	EMAILABLE_MONTHLY_LIMIT?: string;
 	/** "false": never ask GitHub for new Mailroom releases (src/server/updates.ts). */
 	UPDATE_CHECK?: string;
-	/** "1": fake AWS locally (src/server/aws/mock.ts). Nothing is sent. Never in production. */
+	/** "1": fake AWS locally (src/server/aws/mock.ts). Ignored on non-local BETTER_AUTH_URLs. */
 	AWS_MOCK?: string;
 }
 
@@ -66,7 +66,37 @@ export const region = () => cfg().AWS_REGION || "us-east-1";
 export const timezone = () => cfg().TIMEZONE || "UTC";
 export const baseUrl = () => (cfg().BETTER_AUTH_URL ?? "").replace(/\/$/, "");
 
-export const awsMocked = () => cfg().AWS_MOCK === "1";
+/** True when `url` is empty or points to loopback / `*.localhost` (safe for AWS_MOCK=1). */
+export function isLocalBaseUrl(url: string): boolean {
+	if (!url) return true;
+	try {
+		const host = new URL(url).hostname.toLowerCase();
+		return (
+			host === "localhost" ||
+			host === "127.0.0.1" ||
+			host === "[::1]" ||
+			host === "::1" ||
+			host.endsWith(".localhost")
+		);
+	} catch {
+		return false;
+	}
+}
+
+let warnedNonLocalMock = false;
+export function awsMocked(): boolean {
+	if (cfg().AWS_MOCK !== "1") return false;
+	if (!isLocalBaseUrl(baseUrl())) {
+		if (!warnedNonLocalMock) {
+			warnedNonLocalMock = true;
+			console.error(
+				`[aws-mock] Refusing AWS_MOCK=1 because BETTER_AUTH_URL (${baseUrl()}) is not a local URL`,
+			);
+		}
+		return false;
+	}
+	return true;
+}
 
 export const awsConfigured = () =>
 	awsMocked() || (!!cfg().AWS_ACCESS_KEY_ID && !!cfg().AWS_SECRET_ACCESS_KEY);

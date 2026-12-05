@@ -3,6 +3,7 @@ import { ArrowUpRight, KeyRound, RotateCw } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { Method } from "@/components/api-drawer";
+import { ApiPlayground } from "@/components/api-playground";
 import { BrandFilter } from "@/components/brand-filter";
 import { CodeBlock, CodeTabs } from "@/components/code-block";
 import { Confirm } from "@/components/confirm";
@@ -24,8 +25,8 @@ import { useMe } from "@/lib/me";
 import { allows } from "@/lib/permissions";
 import { listedRow, Sketch, useOpened, usePage } from "@/lib/sketch";
 
-type Tab = "api" | "endpoints" | "smtp" | "webhooks";
-const TABS: Tab[] = ["api", "endpoints", "smtp", "webhooks"];
+type Tab = "api" | "playground" | "endpoints" | "smtp" | "webhooks";
+const TABS: Tab[] = ["api", "playground", "endpoints", "smtp", "webhooks"];
 
 export const Route = createFileRoute("/_app/docs")({
 	validateSearch: (s: Record<string, unknown>): { tab?: Tab; brand?: string } => ({
@@ -337,8 +338,27 @@ const ENDPOINTS: [group: string, Endpoint[]][] = [
 		],
 	],
 	[
+		"Companies",
+		[
+			["GET", "/companies", "List B2B companies (search, plan, limit)."],
+			[
+				"POST",
+				"/companies",
+				"Create or update a company by domain (name, domain, plan, mrr, seats, renewal_at, website, notes, properties). Auto-links contacts with matching corporate domains.",
+			],
+			["GET", "/companies/:id", "A company with its members and recent conversations."],
+			["PATCH", "/companies/:id", "Update a company's plan, MRR, seats, or metadata."],
+			["DELETE", "/companies/:id", "Delete a company (its contacts stay)."],
+		],
+	],
+	[
 		"Status and stats",
 		[
+			[
+				"GET",
+				"/openapi.json",
+				"Public OpenAPI 3.1 specification for SDK generation and API clients.",
+			],
 			[
 				"GET",
 				"/status",
@@ -421,15 +441,30 @@ function Docs() {
 				title="API & SMTP"
 				description="Send from code with the API (it follows Resend's), or from any app that speaks SMTP."
 				actions={
-					<Button
-						variant="outline"
-						asChild
-					>
-						<Link to="/api-keys">
-							<KeyRound />
-							API keys
-						</Link>
-					</Button>
+					<div className="flex flex-wrap items-center gap-2">
+						<Button
+							variant="outline"
+							asChild
+						>
+							<a
+								href="/api/openapi.json"
+								target="_blank"
+								rel="noreferrer"
+							>
+								<ArrowUpRight />
+								OpenAPI 3.1 JSON
+							</a>
+						</Button>
+						<Button
+							variant="outline"
+							asChild
+						>
+							<Link to="/api-keys">
+								<KeyRound />
+								API keys
+							</Link>
+						</Button>
+					</div>
 				}
 			/>
 
@@ -444,12 +479,13 @@ function Docs() {
 				}
 				className="gap-8"
 			>
-				<div className="-mt-1 border-b border-border/70">
+				<div className="-mt-1 overflow-x-auto border-b border-border/70 [scrollbar-width:none]">
 					<TabsList
 						variant="line"
-						className="justify-start gap-5 overflow-x-auto [scrollbar-width:none] *:after:bottom-0"
+						className="justify-start gap-5 *:after:bottom-0"
 					>
 						<TabsTrigger value="api">API</TabsTrigger>
+						<TabsTrigger value="playground">Playground</TabsTrigger>
 						<TabsTrigger value="endpoints">Endpoints</TabsTrigger>
 						<TabsTrigger value="smtp">SMTP</TabsTrigger>
 						<TabsTrigger value="webhooks">Webhooks</TabsTrigger>
@@ -484,7 +520,12 @@ function Docs() {
 									code: `curl -X POST ${base}/emails \\\n  -H "Authorization: Bearer $MAILROOM_API_KEY" \\\n  -H "Content-Type: application/json" \\\n  -H "Idempotency-Key: order-1234-receipt" \\\n  -d '{\n    "from": "${SEND.from}",\n    "to": ${SEND.to},\n    "subject": "${SEND.subject}",\n    "html": "${SEND.html}"\n  }'`,
 								},
 								{
-									label: "Node.js",
+									label: "Mailroom TS SDK",
+									lang: "js",
+									code: `import { Mailroom } from "./sdk";\n\nconst mr = new Mailroom({\n  url: "${base.replace(/\/api$/, "")}",\n  apiKey: process.env.MAILROOM_API_KEY!,\n});\n\nawait mr.emails.send({\n  from: "${SEND.from}",\n  to: ${SEND.to},\n  subject: "${SEND.subject}",\n  html: "${SEND.html}",\n  idempotencyKey: "order-1234-receipt",\n});`,
+								},
+								{
+									label: "Node.js (Resend)",
 									lang: "js",
 									code: `// npm install resend\n// RESEND_BASE_URL=${base} (the SDK reads it)\nimport { Resend } from "resend";\n\nconst resend = new Resend(process.env.MAILROOM_API_KEY);\n\nconst { data, error } = await resend.emails.send({\n  from: "${SEND.from}",\n  to: ${SEND.to},\n  subject: "${SEND.subject}",\n  html: "${SEND.html}",\n  tags: [{ name: "kind", value: "receipt" }],\n});`,
 								},
@@ -492,6 +533,10 @@ function Docs() {
 									label: "Python",
 									lang: "python",
 									code: `import os, requests\n\nr = requests.post(\n    "${base}/emails",\n    headers={"Authorization": f"Bearer {os.environ['MAILROOM_API_KEY']}"},\n    json={\n        "from": "${SEND.from}",\n        "to": ${SEND.to},\n        "subject": "${SEND.subject}",\n        "html": "${SEND.html}",\n    },\n)\nprint(r.json())  # {"id": "..."}`,
+								},
+								{
+									label: "Go",
+									code: `req, _ := http.NewRequest("POST", "${base}/emails", strings.NewReader(\`{"from":"${SEND.from}","to":${SEND.to},"subject":"${SEND.subject}","html":"${SEND.html}"}\`))\nreq.Header.Set("Authorization", "Bearer "+os.Getenv("MAILROOM_API_KEY"))\nreq.Header.Set("Content-Type", "application/json")\nresp, err := http.DefaultClient.Do(req)`,
 								},
 								{
 									label: "PHP",
@@ -552,6 +597,14 @@ function Docs() {
 							</li>
 						</Notes>
 					</Section>
+				</TabsContent>
+				<TabsContent
+					value="playground"
+					className={PANEL}
+				>
+					<ApiPlayground
+						origin={typeof window === "undefined" ? "" : window.location.origin}
+					/>
 				</TabsContent>
 				<TabsContent
 					value="endpoints"

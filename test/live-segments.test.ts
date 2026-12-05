@@ -52,7 +52,7 @@ async function people() {
 }
 
 describe("live segments", () => {
-	it("takes in more people than one insert binds (D1: 100 parameters a query)", async () => {
+	it("takes in more people than one D1 insert binds (100 parameters a query)", async () => {
 		fakeOutside();
 		const org = await seedOrg();
 		await createProperty(org.id, { key: "wave", type: "string" });

@@ -8,6 +8,7 @@ import type { ReplyAttachment } from "./db/schema";
 import { cfg } from "./env";
 import { ApiError, notFound, validation } from "./errors";
 import { attachmentsView, downloadUrl, parsedMessage, receivedView } from "./inbound";
+import { hasAutoAi, notifyInboxChange } from "./inbox-live";
 import {
 	afterSavedReply,
 	assertFree,
@@ -313,6 +314,18 @@ export async function threadReceived(
 				.onConflictDoNothing(),
 		),
 	] as never);
+	await notifyInboxChange(row.organization_id, {
+		kind: "inbound",
+		conversation_id: conversationId,
+		channel: "email",
+		subject: row.subject,
+		contact: row.from,
+		unread: true,
+	});
+	if (!row.held && (await hasAutoAi(row.organization_id))) {
+		const { maybeAutoRespond } = await import("./ai");
+		await maybeAutoRespond(row.organization_id, conversationId, now);
+	}
 	return { conversationId, created };
 }
 
@@ -366,7 +379,7 @@ const C_INBOUND = sql.raw(`"conversations"."last_inbound_at"`);
  */
 const unreadSql = (reader: string | null) =>
 	reader
-		? sql<number>`(${C_INBOUND} IS NOT NULL AND EXISTS (SELECT 1 FROM ${re} m WHERE m.conversation_id = ${C_ID} AND m.created_at > coalesce((SELECT r.read_at FROM ${schema.conversationReads} r WHERE r.conversation_id = ${C_ID} AND r.reader = ${reader}), '') AND NOT EXISTS (SELECT 1 FROM ${schema.messageReads} mr WHERE mr.message_id = m.id AND mr.reader = ${reader})))`
+		? sql<number>`(${C_INBOUND} IS NOT NULL AND (CASE WHEN "conversations"."channel" = 'chat' THEN ${C_INBOUND} > coalesce((SELECT r.read_at FROM ${schema.conversationReads} r WHERE r.conversation_id = ${C_ID} AND r.reader = ${reader}), '') ELSE EXISTS (SELECT 1 FROM ${re} m WHERE m.conversation_id = ${C_ID} AND m.created_at > coalesce((SELECT r.read_at FROM ${schema.conversationReads} r WHERE r.conversation_id = ${C_ID} AND r.reader = ${reader}), '') AND NOT EXISTS (SELECT 1 FROM ${schema.messageReads} mr WHERE mr.message_id = m.id AND mr.reader = ${reader})) END))`
 		: sql<number>`0`;
 
 const draftsSql = sql<number>`(SELECT count(*) FROM ${rp} d WHERE d.conversation_id = ${C_ID} AND d.status IN ('draft', 'sending'))`;
@@ -518,8 +531,12 @@ export function conversationView(
 		held: actor?.type === "agent" ? false : !!x.held_at,
 		/** When mail was last held (people only): releasing passes it back, so later mail stays held. */
 		held_at: actor?.type === "agent" ? null : x.held_at,
-		channel: (x.channel === "chat" ? "chat" : "email") as "chat" | "email",
-		...(x.channel === "chat"
+		channel: (isChatLikeChannel(x.channel) ? x.channel : "email") as
+			| "chat"
+			| "whatsapp"
+			| "telegram"
+			| "email",
+		...(isChatLikeChannel(x.channel)
 			? {
 					visitor: {
 						name: x.visitor_name,
@@ -530,10 +547,16 @@ export function conversationView(
 						verified: !!x.visitor_user_id,
 						user_id: x.visitor_user_id,
 						attributes: x.visitor_attributes ?? null,
+						context: x.visitor_context ?? null,
 					},
 				}
 			: {}),
 	};
+}
+
+/** True for real-time chat channels (website chat, WhatsApp, Telegram) whose messages live in chat_messages. */
+export function isChatLikeChannel(channel: string | null | undefined): boolean {
+	return channel === "chat" || channel === "whatsapp" || channel === "telegram";
 }
 
 /** One conversation the actor may see; not found otherwise. */
@@ -565,15 +588,19 @@ async function readState(reader: string | null, conversationId: string, ids: str
 			)
 			.get(),
 		ids.length
-			? db
-					.select({ id: schema.messageReads.message_id })
-					.from(schema.messageReads)
-					.where(
-						and(
-							inArray(schema.messageReads.message_id, ids),
-							eq(schema.messageReads.reader, reader),
-						),
-					)
+			? Promise.all(
+					chunk(ids, 90).map((part) =>
+						db
+							.select({ id: schema.messageReads.message_id })
+							.from(schema.messageReads)
+							.where(
+								and(
+									inArray(schema.messageReads.message_id, part),
+									eq(schema.messageReads.reader, reader),
+								),
+							),
+					),
+				).then((parts) => parts.flat())
 			: [],
 	]);
 	return { mark: mark?.at ?? "", read: new Set(rows.map((r) => r.id)) };
@@ -642,24 +669,30 @@ export async function getConversation(
 		: (messages.findLast((m) => m.answers_email_id)?.answers_email_id ?? null);
 	const outbound = [...new Set([...sentIds, ...(firstAnswers ? [firstAnswers] : [])])];
 	const emails = outbound.length
-		? await db
-				.select({
-					id: schema.emails.id,
-					status: schema.emails.status,
-					last_event: schema.emails.last_event,
-					sent_at: schema.emails.sent_at,
-					from: schema.emails.from,
-					to: schema.emails.to,
-					subject: schema.emails.subject,
-					created_at: schema.emails.created_at,
-				})
-				.from(schema.emails)
-				.where(
-					and(
-						inArray(schema.emails.id, outbound),
-						inArray(schema.emails.organization_id, actor.brands),
+		? (
+				await Promise.all(
+					chunk(outbound, Math.max(1, 95 - actor.brands.length)).map((part) =>
+						db
+							.select({
+								id: schema.emails.id,
+								status: schema.emails.status,
+								last_event: schema.emails.last_event,
+								sent_at: schema.emails.sent_at,
+								from: schema.emails.from,
+								to: schema.emails.to,
+								subject: schema.emails.subject,
+								created_at: schema.emails.created_at,
+							})
+							.from(schema.emails)
+							.where(
+								and(
+									inArray(schema.emails.id, part),
+									inArray(schema.emails.organization_id, actor.brands),
+								),
+							),
 					),
 				)
+			).flat()
 		: [];
 	const dots = (s: string | null | undefined) =>
 		s && actor.masked ? maskDigits(s) : (s ?? null);
@@ -699,7 +732,10 @@ export async function getConversation(
 								: {}),
 						}
 					: {}),
-				attachments: v.attachments,
+				attachments:
+					m.attachments?.length && actor.permissions.has("attachments") && !actor.masked
+						? await attachmentsView(m, o.now)
+						: v.attachments,
 				spam: v.spam,
 				verdicts: v.verdicts,
 				/** Why it looks suspicious (people only), and whether agents wait for a person. */
@@ -748,15 +784,16 @@ export async function getConversation(
 		};
 	});
 	const origin = firstAnswers ? emails.find((e) => e.id === firstAnswers) : null;
-	// A website chat's lines (src/server/chat.ts), the newest MAX_CHAT.
-	const chat =
-		row.c.channel === "chat"
-			? await (async () => {
-					const { chatLines, teamLines } = await import("./chat");
-					const lines = await teamLines(await chatLines(id, { limit: MAX_CHAT }), o.now);
-					return lines.map((l) => ({ ...l, text: dots(l.text) ?? "" }));
-				})()
-			: [];
+	// Chat/omnichannel/portal lines (src/server/chat.ts), the newest MAX_CHAT.
+	// Always queried (indexed by conversation_id) so WhatsApp, Telegram, website chat, and B2B portal
+	// replies on email tickets all appear inline in the inbox timeline.
+	const chat = await (async () => {
+		const { chatLines, teamLines } = await import("./chat");
+		const raw = await chatLines(id, { limit: MAX_CHAT });
+		if (!raw.length) return [];
+		const lines = await teamLines(raw, o.now);
+		return lines.map((l) => ({ ...l, text: dots(l.text) ?? "" }));
+	})();
 	const timeline = [
 		...(origin
 			? [
@@ -1011,6 +1048,264 @@ export async function updateConversation(
 	}
 	if (v.read !== undefined) await markRead(actor, x, v.read, now);
 	const fresh = await conversationFor(actor, id);
+	await notifyInboxChange(x.organization_id, { kind: "updated", conversation_id: id });
+	return conversationView(fresh.c, fresh, actor, now);
+}
+
+/** Updates up to 100 conversations at once (resolve, reopen, assign, tag, priority, snooze, read). */
+export async function bulkUpdateConversations(
+	actor: InboxActor,
+	ids: string[],
+	raw: unknown,
+	now = Date.now(),
+) {
+	need(actor, "read");
+	const unique = [...new Set(ids.filter((x) => typeof x === "string" && x.trim()))].slice(0, 100);
+	if (!unique.length) return { updated: 0, failed: [] as { id: string; error: string }[] };
+	const v = conversationUpdate.parse(raw ?? {});
+	let updated = 0;
+	const failed: { id: string; error: string }[] = [];
+	const brands = new Set<string>();
+	for (const id of unique) {
+		try {
+			const res = await updateConversation(actor, id, v, now);
+			brands.add(res.brand_id);
+			updated++;
+		} catch (error) {
+			failed.push({
+				id,
+				error: error instanceof Error ? error.message : "Could not update",
+			});
+		}
+	}
+	for (const b of brands) await notifyInboxChange(b, { kind: "bulk" });
+	return { updated, failed };
+}
+
+const startConversationInput = z.object({
+	brand: z.string().optional(),
+	inbox: z.string().nullish(),
+	from: z.string().trim().min(3).max(320),
+	to: z.union([z.string(), z.array(z.string())]),
+	cc: z.union([z.string(), z.array(z.string())]).optional(),
+	subject: z.string().trim().min(1).max(300),
+	text: z.string().max(100_000),
+	html: z.string().max(250_000).optional(),
+	tags: z.array(z.string().max(40)).max(20).optional(),
+});
+
+const splitAddresses = (v: string | string[] | undefined) =>
+	(Array.isArray(v) ? v : (v ?? "").split(/[,\n]+/)).map((s) => s.trim()).filter(Boolean);
+
+/**
+ * Starts a brand-new 1-to-1 email conversation from the Inbox. The reply threads into the
+ * conversation automatically when the recipient writes back (via conversation_refs).
+ */
+export async function startConversation(
+	actor: InboxActor,
+	raw: unknown,
+	sender: Sender,
+	now = Date.now(),
+) {
+	need(actor, "send");
+	const v = startConversationInput.parse(raw ?? {});
+	const to = splitAddresses(v.to);
+	const cc = splitAddresses(v.cc);
+	if (!to.length) throw validation("to: enter at least one recipient");
+	if (to.length + cc.length > 50) throw validation("Up to 50 recipients");
+	if (!v.text.trim()) throw validation("text: write a message");
+	if (/[\r\n]/.test(v.from) || [...to, ...cc].some((a) => /[\r\n]/.test(a)))
+		throw validation("Addresses can't contain line breaks");
+	const inbox = v.inbox ? await inboxFor(actor, v.inbox) : null;
+	const brandId = inbox?.organization_id ?? v.brand ?? actor.brands[0];
+	if (!brandId || !actor.brands.includes(brandId)) throw notFound("Brand");
+	if (inbox) checkSendLists(inbox, [...to, ...cc]);
+	const from = v.from;
+	const text = signed(v.text, inbox, actor.name);
+	const escaped = text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+	const html =
+		v.html ??
+		`<div style="font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;font-size:15px;line-height:1.5;white-space:pre-wrap">${escaped}</div>`;
+	const convId = crypto.randomUUID();
+	const replyId = crypto.randomUUID();
+	const at = iso(now);
+	const emailId = await sender.send(brandId, {
+		brand: brandId,
+		from,
+		to,
+		...(cc.length ? { cc } : {}),
+		...(inbox && lowerBare(from) !== inbox.address ? { reply_to: [inbox.address] } : {}),
+		subject: v.subject,
+		text,
+		html,
+		tags: [{ name: "conversation", value: convId }],
+	});
+	const tags = [...new Set((v.tags ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean))];
+	await db.batch([
+		db.insert(c).values({
+			id: convId,
+			organization_id: brandId,
+			inbox_id: inbox?.id ?? null,
+			channel: "email",
+			subject: v.subject,
+			contact: to[0] ?? "",
+			contact_address: addressOf(to[0]),
+			status: "open",
+			messages: 1,
+			snippet: snippetOf(v.text),
+			last_message_at: at,
+			last_inbound_at: null,
+			last_reply_at: at,
+			first_reply_at: at,
+			replied_by: actor.type,
+			assignee: actor.reader,
+			tags: tags.length ? tags : null,
+			priority: "normal",
+			created_at: at,
+			updated_at: at,
+		}),
+		db.insert(rp).values({
+			id: replyId,
+			organization_id: brandId,
+			conversation_id: convId,
+			inbox_id: inbox?.id ?? null,
+			in_reply_to: null,
+			status: "sent",
+			from,
+			to,
+			cc: cc.length ? cc : null,
+			subject: v.subject,
+			text,
+			html,
+			email_id: emailId,
+			author_type: actor.type,
+			author_id: actor.id,
+			author_name: actor.name,
+			sent_by: null,
+			review: null,
+			sent_at: at,
+			created_at: at,
+			updated_at: at,
+		}),
+		db
+			.insert(schema.conversationRefs)
+			.values({
+				organization_id: brandId,
+				scope: inbox?.id ?? "",
+				ref: `email:${emailId}`,
+				conversation_id: convId,
+			})
+			.onConflictDoNothing(),
+	] as never);
+	await markRead(actor, { id: convId, channel: "email" }, true, now);
+	await logInbox(actor, {
+		brandId,
+		inboxId: inbox?.id ?? null,
+		conversationId: convId,
+		action: "reply.sent",
+		detail: { reply_id: replyId, email_id: emailId, to: to.map(lowerBare), started: true },
+		now,
+	});
+	await notifyInboxChange(brandId, {
+		kind: "started",
+		conversation_id: convId,
+		channel: "email",
+		subject: v.subject,
+		contact: to[0],
+	});
+	const fresh = await conversationFor(actor, convId);
+	return conversationView(fresh.c, fresh, actor, now);
+}
+
+/**
+ * Merges one or more conversations of the same brand into `keepId`: moves all inbound emails,
+ * replies, drafts, internal notes, chat messages and threading refs into `keepId`, combines
+ * tags, updates counters and removes the merged conversations.
+ */
+export async function mergeConversations(
+	actor: InboxActor,
+	keepId: string,
+	dropIds: string[],
+	now = Date.now(),
+) {
+	need(actor, "triage");
+	const keep = (await conversationFor(actor, keepId)).c;
+	const unique = [...new Set(dropIds.filter((id) => id && id !== keepId))].slice(0, 20);
+	if (!unique.length) throw validation("Pick at least one other conversation to merge");
+	const drops: Conversation[] = [];
+	for (const id of unique) {
+		const row = (await conversationFor(actor, id)).c;
+		if (row.organization_id !== keep.organization_id)
+			throw validation("Conversations must belong to the same brand to merge");
+		drops.push(row);
+	}
+	const ids = drops.map((d) => d.id);
+	const existingRefs = await db
+		.select()
+		.from(schema.conversationRefs)
+		.where(inArray(schema.conversationRefs.conversation_id, ids));
+	await db.batch([
+		db.update(re).set({ conversation_id: keep.id }).where(inArray(re.conversation_id, ids)),
+		db.update(rp).set({ conversation_id: keep.id }).where(inArray(rp.conversation_id, ids)),
+		db
+			.update(schema.conversationNotes)
+			.set({ conversation_id: keep.id })
+			.where(inArray(schema.conversationNotes.conversation_id, ids)),
+		db
+			.update(schema.chatMessages)
+			.set({ conversation_id: keep.id })
+			.where(inArray(schema.chatMessages.conversation_id, ids)),
+		db
+			.delete(schema.conversationRefs)
+			.where(inArray(schema.conversationRefs.conversation_id, ids)),
+		...chunk(existingRefs, 20).map((part) =>
+			db
+				.insert(schema.conversationRefs)
+				.values(
+					part.map((r) => ({
+						organization_id: r.organization_id,
+						scope: keep.inbox_id ?? r.scope,
+						ref: r.ref,
+						conversation_id: keep.id,
+					})),
+				)
+				.onConflictDoNothing(),
+		),
+	] as never);
+	const mergedTags = [...new Set([...(keep.tags ?? []), ...drops.flatMap((d) => d.tags ?? [])])];
+	const all = [keep, ...drops];
+	const maxIso = (vals: (string | null)[]) =>
+		vals
+			.filter((v): v is string => !!v)
+			.sort()
+			.at(-1) ?? null;
+	const latest = [...all].sort((a, b) => b.last_message_at.localeCompare(a.last_message_at))[0];
+	const totalMessages = all.reduce((n, x) => n + x.messages, 0);
+	await db.batch([
+		db
+			.update(c)
+			.set({
+				messages: totalMessages,
+				tags: mergedTags.length ? mergedTags : null,
+				last_message_at: latest?.last_message_at ?? keep.last_message_at,
+				last_inbound_at: maxIso(all.map((x) => x.last_inbound_at)),
+				last_reply_at: maxIso(all.map((x) => x.last_reply_at)),
+				snippet: latest?.snippet ?? keep.snippet,
+				updated_at: iso(now),
+			})
+			.where(eq(c.id, keep.id)),
+		db.delete(c).where(inArray(c.id, ids)),
+	] as never);
+	await logInbox(actor, {
+		brandId: keep.organization_id,
+		inboxId: keep.inbox_id,
+		conversationId: keep.id,
+		action: "conversation.merged",
+		detail: { merged: ids },
+		now,
+	});
+	await notifyInboxChange(keep.organization_id, { kind: "merged", conversation_id: keep.id });
+	const fresh = await conversationFor(actor, keep.id);
 	return conversationView(fresh.c, fresh, actor, now);
 }
 
@@ -1419,8 +1714,8 @@ async function participants(conversationId: string, own: string[]) {
 
 /** What a reply would be, filled in where the caller left it out. */
 async function replyDefaults(x: Conversation, inbox: Inbox | null) {
-	// A website chat's reply goes to the chat (and to the visitor's email only if they left).
-	if (x.channel === "chat")
+	// A chat/WhatsApp/Telegram reply goes to the chat channel (and to visitor_email only if left).
+	if (isChatLikeChannel(x.channel))
 		return {
 			last: undefined,
 			to: x.visitor_email ? [x.visitor_email] : [],
@@ -1467,7 +1762,7 @@ export async function saveDraft(
 	if (v.saved_reply_id && v.text === undefined)
 		v.text = (await savedReplyText(actor, x, v.saved_reply_id)).text;
 	// A chat line has a cap (src/server/chat.ts): say so now, not when the draft is sent.
-	if (x.channel === "chat" && v.text !== undefined)
+	if (isChatLikeChannel(x.channel) && v.text !== undefined)
 		(await import("./chat")).assertTeamText(v.text);
 	const inbox = await inboxOfConversation(x);
 	const d = await replyDefaults(x, inbox);
@@ -1674,15 +1969,15 @@ export async function sendReply(
 	if (!o.automatic) assertFree(actor, x, now);
 	// A chat line from a draft carries the draft's id as its client id: a second Send of the
 	// same draft (a retry after a lost answer, a double click) finds the line instead of failing.
-	const clientId =
-		x.channel === "chat" && o.draftId ? `draft:${o.draftId}` : (o.clientId ?? null);
-	if (x.channel === "chat" && clientId) {
+	const chatLike = isChatLikeChannel(x.channel);
+	const clientId = chatLike && o.draftId ? `draft:${o.draftId}` : (o.clientId ?? null);
+	if (chatLike && clientId) {
 		const { lineAsReply, lineByClientId } = await import("./chat");
 		const again = await lineByClientId(x.id, clientId);
 		if (again) return lineAsReply(again, x);
 	}
 	// An email draft that already went: the same reply again, not "Draft not found".
-	if (o.draftId && x.channel !== "chat") {
+	if (o.draftId && !chatLike) {
 		const sent = await db
 			.select()
 			.from(rp)
@@ -1708,8 +2003,8 @@ export async function sendReply(
 				`A new message came in (${newest.id}) since the one this reply answers: read it first`,
 			);
 	}
-	// A website chat: the line goes to the chat (src/server/chat.ts).
-	if (x.channel === "chat") {
+	// A website chat, WhatsApp, or Telegram conversation: the line goes through teamSays (src/server/chat.ts).
+	if (chatLike) {
 		const { lineAsReply, teamSays } = await import("./chat");
 		if (draft) await lockDraft(draft.id, now);
 		try {
@@ -1944,6 +2239,11 @@ export async function sendReply(
 		if (fresh) await afterSavedReply(actor, fresh, saved, now);
 	}
 	const row = await db.select().from(rp).where(eq(rp.id, replyId)).get();
+	await notifyInboxChange(x.organization_id, {
+		kind: "reply",
+		conversation_id: x.id,
+		channel: x.channel,
+	});
 	return { ...replyView(row as Reply), scheduled_for: sendAt ? iso(sendAt) : null };
 }
 
@@ -2158,7 +2458,7 @@ async function purgeWhere(where: ReturnType<typeof and>, rounds: number) {
 				),
 			);
 		await dropFiles(drafts.flatMap((d) => d.a ?? []));
-		const chats = rows.filter((r) => r.channel === "chat");
+		const chats = rows.filter((r) => isChatLikeChannel(r.channel));
 		if (chats.length) {
 			const bucket = archiveBucket();
 			if (bucket) {

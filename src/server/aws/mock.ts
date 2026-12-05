@@ -1,13 +1,14 @@
 /**
- * AWS_MOCK=1: a stand-in for Amazon SES, SNS, STS and IAM, so the whole app runs locally with no
- * AWS account. Every call succeeds as if the account were set up and out of the sandbox; domains
- * verify at once. A sent email gets its SES events shortly after, the way SNS would post them:
+ * AWS_MOCK=1: a stand-in for Amazon SES, SNS, STS, IAM, S3 and Cost Explorer, so the whole app
+ * runs locally with no AWS account. Every call succeeds as if the account were set up and out of
+ * the sandbox; domains verify at once. A sent email gets its SES events shortly after, the way SNS
+ * would post them:
  *
  *   bounce@…     → hard Bounce        complaint@… → Delivery, then Complaint
  *   ooto@…       → soft Bounce        anything else → Delivery
  *
  * (the local parts SES's own mailbox simulator uses, so a test list means the same thing on the
- * real thing at success@simulator.amazonses.com). Never set it in production: nothing leaves.
+ * real thing at success@simulator.amazonses.com). Only allowed for local URLs (env.ts).
  */
 
 type ApplyEvent = (event: Record<string, unknown>, eventId: string) => Promise<unknown>;
@@ -22,7 +23,7 @@ const xml = (action: string, inner: string) =>
 
 const ACCOUNT = "000000000000";
 
-/** What SES would answer, by path. */
+/** What SES v2 would answer, by path. */
 function ses(method: string, path: string, body: Record<string, unknown>): unknown {
 	if (path === "/v2/email/account")
 		return {
@@ -147,6 +148,17 @@ export function mockAwsFetch(
 	return async (input, init) => {
 		const request = input instanceof Request ? input : new Request(String(input), init);
 		const url = new URL(request.url);
+		// S3 bucket calls (inbound receiving drop box).
+		if (/\.s3\.[a-z0-9-]+\.amazonaws\.com$/i.test(url.hostname)) {
+			return new Response("", { status: 200 });
+		}
+		// Cost Explorer (JSON 1.1 API).
+		if (/^ce\.[a-z0-9-]+\.amazonaws\.com$/i.test(url.hostname)) {
+			return Response.json({
+				ResultsByTime: [],
+				Total: { Amount: "0", Unit: "USD" },
+			});
+		}
 		const text =
 			request.method === "GET" || request.method === "DELETE" ? "" : await request.text();
 		// Query APIs (SNS, STS, IAM, SES v1): form bodies, XML answers.
@@ -166,6 +178,8 @@ export function mockAwsFetch(
 					action,
 					`<AccessKey><AccessKeyId>AKIAMOCK${seq}</AccessKeyId><SecretAccessKey>mock</SecretAccessKey></AccessKey>`,
 				);
+			if (action === "DescribeActiveReceiptRuleSet")
+				return xml(action, "<Metadata><Name>mailroom</Name></Metadata>");
 			return xml(action, "");
 		}
 		const body = (text ? JSON.parse(text) : {}) as Record<string, unknown>;

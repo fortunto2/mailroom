@@ -133,6 +133,21 @@ async function publicPage(request: Request, url: URL): Promise<Response | null> 
 		const { handleHelpPage } = await import("./server/help-center");
 		return secured(await handleHelpPage(request));
 	}
+	// Standalone public changelog timeline, RSS feed & reactions (src/server/changelog-public.ts).
+	if (url.pathname.startsWith("/changelog/")) {
+		const { handleChangelogPage } = await import("./server/changelog-public");
+		return secured(await handleChangelogPage(request));
+	}
+	// Public Status Page, JSON API & RSS feed (src/server/status-page.ts).
+	if (url.pathname.startsWith("/status/")) {
+		const { handleStatusPage } = await import("./server/status-page");
+		return secured(await handleStatusPage(request));
+	}
+	// B2B Customer Support Portal (src/server/portal.ts).
+	if (url.pathname.startsWith("/portal/")) {
+		const { handlePortalPage } = await import("./server/portal");
+		return secured(await handlePortalPage(request));
+	}
 	// Surveys: a website's link, an email's answer links (src/server/surveys.ts).
 	if (url.pathname.startsWith("/s/") && (request.method === "GET" || request.method === "POST")) {
 		const { handleSurveyPage } = await import("./server/surveys");
@@ -224,6 +239,47 @@ export default withSentry(sentryOptions, {
 			const { handleTeamLive } = await import("./server/chat-public");
 			return secured(await handleTeamLive(request));
 		}
+		if (url.pathname === "/inbox-live") {
+			const { handleInboxLive } = await import("./server/inbox-live");
+			return secured(await handleInboxLive(request));
+		}
+		// Inbound billing webhooks (Stripe, Polar, Lemon Squeezy) -> sync contacts, companies & events.
+		const billingHook = /^\/hooks\/billing\/([A-Za-z0-9_-]{6,64})$/.exec(url.pathname);
+		if (billingHook?.[1]) {
+			const { handleBillingWebhook } = await import("./server/billing-connectors");
+			return secured(await handleBillingWebhook(billingHook[1], request));
+		}
+		// Inbound GitHub / Linear issue webhooks -> reopen linked conversations when issues close.
+		const issueHook = /^\/hooks\/issues\/([A-Za-z0-9_-]{4,64})\/(github|linear)$/.exec(
+			url.pathname,
+		);
+		if (issueHook?.[1] && issueHook[2]) {
+			const { handleIssueWebhook } = await import("./server/issue-links");
+			return secured(
+				await handleIssueWebhook(
+					issueHook[1],
+					issueHook[2] as "github" | "linear",
+					request,
+				),
+			);
+		}
+		// Inbound Slack Events API webhook -> two-way replies into Inbox conversations.
+		const slackHook = /^\/hooks\/slack\/([A-Za-z0-9_-]{4,64})$/.exec(url.pathname);
+		if (slackHook?.[1]) {
+			const { handleSlackInboundWebhook } = await import("./server/issue-links");
+			return secured(await handleSlackInboundWebhook(slackHook[1], request));
+		}
+		// Inbound WhatsApp Business Cloud API & Telegram Bot omnichannel webhooks.
+		const waHook = /^\/hooks\/whatsapp\/([A-Za-z0-9_-]{4,64})$/.exec(url.pathname);
+		if (waHook?.[1]) {
+			const { handleWhatsAppWebhook } = await import("./server/omnichannel");
+			return secured(await handleWhatsAppWebhook(waHook[1], request));
+		}
+		const tgHook = /^\/hooks\/telegram\/([A-Za-z0-9_-]{4,64})$/.exec(url.pathname);
+		if (tgHook?.[1]) {
+			const { handleTelegramWebhook } = await import("./server/omnichannel");
+			return secured(await handleTelegramWebhook(tgHook[1], request));
+		}
 		const page = await publicPage(request, url);
 		if (page) return page;
 		// A received email's attachment, from the signed link the API gives (src/server/inbound.ts).
@@ -267,6 +323,13 @@ export default withSentry(sentryOptions, {
 			const { redirectToLastUsed } = await import("./server/org-handles");
 			const moved = await redirectToLastUsed(request);
 			if (moved) return secured(moved);
+		}
+		// Reject malformed `/_serverFn/*` requests with 400 before TanStack Start passes them to
+		// Seroval (which throws and logs a 500 on plain JSON like `{}`).
+		if (url.pathname === "/_serverFn" || url.pathname.startsWith("/_serverFn/")) {
+			const { validateServerFnRequest } = await import("./server/server-fn-guard");
+			const bad = await validateServerFnRequest(request, url);
+			if (bad) return secured(bad);
 		}
 		// The first paint's links carry the organization this address names (src/router.tsx).
 		return secured(await requestHandle.run(handle, () => handler.fetch(request)));

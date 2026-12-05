@@ -4,9 +4,16 @@ import { useState } from "react";
 import { toast } from "sonner";
 import { z } from "zod";
 import { AccessLogCard } from "@/components/access-log-card";
+import { AiSettingsCard } from "@/components/ai-settings-card";
 import { ArchiveCard } from "@/components/archive-card";
 import { DigestCard } from "@/components/digest-card";
 import { FirewallCard, FirewallsOverview } from "@/components/firewall-card";
+import {
+	BillingConnectorsCard,
+	IssueAndSlackSyncCard,
+	MigrationImporterCard,
+	SendingTransportCard,
+} from "@/components/integrations-settings-cards";
 import { MarketingRulesCard } from "@/components/marketing-rules-card";
 import { OrgAvatar } from "@/components/org-avatar";
 import { OrgLogoCard } from "@/components/org-logo-card";
@@ -14,6 +21,7 @@ import { Page, PageHeader } from "@/components/page";
 import { OrganizationLimitsCard } from "@/components/sending-limits";
 import { SesAccountCard } from "@/components/ses-account-card";
 import { ApprovalCard, MembersCard, RolesCard } from "@/components/team";
+import { TeamAlertsCard } from "@/components/team-alerts-card";
 import { Button } from "@/components/ui/button";
 import {
 	Card,
@@ -27,6 +35,11 @@ import {
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import {
+	AiKnowledgeAndActionsCard,
+	OmnichannelCard,
+	StatusPageAndPortalCard,
+} from "@/components/v3-platform-cards";
 import { accessLogFn, firewallsFn } from "@/functions/recipients";
 import { renameOrganizationFn, teamFn } from "@/functions/team";
 import { errorMessage } from "@/lib/errors";
@@ -174,6 +187,13 @@ function Settings() {
 				>
 					<Organization canManage={canManage} />
 					<OrgLogoCard canManage={canManage} />
+					<AiSettingsCard canEdit={canManage} />
+					<AiKnowledgeAndActionsCard canEdit={canManage} />
+					<OmnichannelCard canEdit={canManage} />
+					<StatusPageAndPortalCard canEdit={canManage} />
+					<TeamAlertsCard canEdit={canManage} />
+					<BillingConnectorsCard canEdit={canManage} />
+					<IssueAndSlackSyncCard canEdit={canManage} />
 				</TabsContent>
 				<TabsContent
 					value="team"
@@ -222,6 +242,7 @@ function Settings() {
 					)}
 					<MarketingRulesCard canManage={canManage} />
 					<OrganizationLimitsCard />
+					<SendingTransportCard canEdit={canManage} />
 					<SesAccountCard />
 				</TabsContent>
 				<TabsContent
@@ -230,6 +251,7 @@ function Settings() {
 				>
 					<DigestCard canManage={canManage} />
 					<ArchiveCard canManage={canManage} />
+					<MigrationImporterCard canEdit={canManage} />
 					<AccessLogCard rows={log} />
 				</TabsContent>
 			</Tabs>

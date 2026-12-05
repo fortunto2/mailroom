@@ -1,6 +1,6 @@
 import { createFileRoute, Link, useRouter } from "@tanstack/react-router";
-import { MoreHorizontal, Pause, Play, Trash2, Workflow, X } from "lucide-react";
-import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { FlaskConical, MoreHorizontal, Pause, Play, Trash2, Workflow, X } from "lucide-react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { ApiDrawer } from "@/components/api-drawer";
 import {
@@ -19,6 +19,15 @@ import { StatusBadge } from "@/components/status-badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
+import {
+	Dialog,
+	DialogBody,
+	DialogContent,
+	DialogDescription,
+	DialogFooter,
+	DialogHeader,
+	DialogTitle,
+} from "@/components/ui/dialog";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -44,6 +53,7 @@ import {
 	deleteAutomationFn,
 	getAutomationFn,
 	saveAutomationFn,
+	simulateAutomationFn,
 } from "@/functions/automations";
 import {
 	blank,
@@ -218,6 +228,12 @@ const TRIGGERS: { type: TriggerType; label: string; hint: string; group: string 
 const OWN_EVENTS = [
 	{ name: "poll.answered", hint: "Someone answered a poll in a broadcast" },
 	{ name: "referral.milestone", hint: "Someone reached a referral reward" },
+	{ name: "billing.subscription_started", hint: "A customer started a paid subscription" },
+	{ name: "billing.payment_succeeded", hint: "An invoice or order payment succeeded" },
+	{ name: "billing.payment_failed", hint: "An invoice payment failed (dunning)" },
+	{ name: "billing.trial_ending", hint: "A customer's trial is about to end" },
+	{ name: "billing.subscription_canceled", hint: "A subscription was canceled (win-back)" },
+	{ name: "billing.checkout_completed", hint: "A billing checkout session completed" },
 ];
 
 /** The triggers that may start again for the same contact (as the server allows). */
@@ -260,7 +276,37 @@ function AutomationPage() {
 	useEffect(() => setForm(savedForm()), [saved.updated_at, saved.id]);
 	const dirty = JSON.stringify(toFields(form)) !== JSON.stringify(toFields(savedForm()));
 	const [busy, setBusy] = useState<"save" | "status" | null>(null);
+	const inspectorRef = useRef<HTMLElement>(null);
+	const pickNode = (key: string | null) => {
+		setSelected(key);
+		if (key && typeof window !== "undefined" && window.innerWidth < 1024) {
+			requestAnimationFrame(() => {
+				inspectorRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+			});
+		}
+	};
 	const [deleting, setDeleting] = useState(false);
+	const [dryOpen, setDryOpen] = useState(false);
+	const [dryEmail, setDryEmail] = useState("");
+	const [dryBusy, setDryBusy] = useState(false);
+	const [dryResult, setDryResult] = useState<Awaited<
+		ReturnType<typeof simulateAutomationFn>
+	> | null>(null);
+	const runDry = async () => {
+		if (!dryEmail.trim()) return;
+		setDryBusy(true);
+		try {
+			setDryResult(
+				await simulateAutomationFn({
+					data: { automation: saved.id, email: dryEmail.trim() },
+				}),
+			);
+		} catch (error) {
+			toast.error(await errorMessage(error));
+		} finally {
+			setDryBusy(false);
+		}
+	};
 	const [selected, setSelected] = useState<string | null>(null);
 	const set = <K extends keyof Form>(k: K, v: Form[K]) => setForm((f) => ({ ...f, [k]: v }));
 	const setStep = (key: string, change: Partial<Step>) =>
@@ -490,6 +536,13 @@ function AutomationPage() {
 					title={saved.name}
 					actions={
 						<>
+							<Button
+								variant="outline"
+								onClick={() => setDryOpen(true)}
+							>
+								<FlaskConical />
+								Dry run
+							</Button>
 							{canManage && (
 								<>
 									<Button
@@ -566,6 +619,110 @@ function AutomationPage() {
 					}
 				/>
 			</div>
+			<Dialog
+				open={dryOpen}
+				onOpenChange={setDryOpen}
+			>
+				<DialogContent className="sm:max-w-lg">
+					<DialogHeader>
+						<DialogTitle>Dry-run this automation</DialogTitle>
+						<DialogDescription>
+							Trace which branches and steps a contact would take right now. No emails
+							are sent and no contact data changes.
+						</DialogDescription>
+					</DialogHeader>
+					<form
+						className="contents"
+						onSubmit={(e) => {
+							e.preventDefault();
+							void runDry();
+						}}
+					>
+						<DialogBody className="flex flex-col gap-4">
+							<Field>
+								<FieldLabel htmlFor="dry-email">Contact email</FieldLabel>
+								<div className="flex gap-2">
+									<Input
+										id="dry-email"
+										type="email"
+										required
+										placeholder="customer@example.com"
+										value={dryEmail}
+										onChange={(e) => setDryEmail(e.target.value)}
+									/>
+									<Button
+										type="submit"
+										disabled={dryBusy || !dryEmail.trim()}
+									>
+										{dryBusy ? <Spinner /> : <FlaskConical />}
+										Trace
+									</Button>
+								</div>
+								<FieldDescription>
+									Uses the saved steps. Save any edits first to trace them.
+								</FieldDescription>
+							</Field>
+							{dryResult && (
+								<div className="flex flex-col gap-3 rounded-lg border bg-muted/20 p-3 text-sm">
+									<div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+										<span className="font-medium text-foreground">
+											{dryResult.contact.email}
+										</span>
+										<span>
+											·{" "}
+											{dryResult.contact.exists
+												? "Existing contact"
+												: "Simulated (not in contacts)"}
+										</span>
+										{dryResult.contact.unsubscribed && (
+											<span className="text-destructive">· Unsubscribed</span>
+										)}
+										{dryResult.contact.quiet && (
+											<span className="text-warning">· Quiet / paused</span>
+										)}
+									</div>
+									{dryResult.steps.length === 0 ? (
+										<p className="text-xs text-muted-foreground">
+											No steps yet.
+										</p>
+									) : (
+										<ol className="flex flex-col gap-1.5">
+											{dryResult.steps.map((s) => (
+												<li
+													key={s.step}
+													className="flex items-start gap-2 text-xs"
+												>
+													<span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-muted font-mono text-[11px]">
+														{s.step}
+													</span>
+													<span className="min-w-0 flex-1 pt-0.5">
+														{s.detail}
+													</span>
+												</li>
+											))}
+										</ol>
+									)}
+									<p className="border-t pt-2 text-xs font-medium">
+										Result:{" "}
+										{dryResult.outcome === "complete"
+											? "Reaches end of flow"
+											: "Exits early"}
+									</p>
+								</div>
+							)}
+						</DialogBody>
+						<DialogFooter>
+							<Button
+								type="button"
+								variant="ghost"
+								onClick={() => setDryOpen(false)}
+							>
+								Close
+							</Button>
+						</DialogFooter>
+					</form>
+				</DialogContent>
+			</Dialog>
 			<Confirm
 				open={deleting}
 				onOpenChange={setDeleting}
@@ -638,7 +795,7 @@ function AutomationPage() {
 				<AutomationCanvas
 					form={form}
 					selected={selected}
-					onSelect={setSelected}
+					onSelect={pickNode}
 					here={here}
 					describe={describe}
 					trigger={triggerInfo}
@@ -646,10 +803,13 @@ function AutomationPage() {
 					onInsert={(at, index, kind) => {
 						const step = { ...blank(kind.type), action: kind.action ?? "add" };
 						setForm((f) => ({ ...f, steps: insertStep(f.steps, at, index, step) }));
-						setSelected(step.key);
+						pickNode(step.key);
 					}}
 				/>
-				<aside className="flex min-w-0 flex-col border-t border-border/70 lg:max-h-[calc(100vh-8rem)] lg:min-h-[560px] lg:border-t-0 lg:border-l">
+				<aside
+					ref={inspectorRef}
+					className="flex min-w-0 flex-col border-t border-border/70 lg:max-h-[calc(100vh-8rem)] lg:min-h-[560px] lg:border-t-0 lg:border-l"
+				>
 					{selected === "trigger" ? (
 						<Panel
 							icon={TRIGGER_ICON[form.trigger]}
@@ -1739,24 +1899,97 @@ function StepFields({
 				)}
 			</>
 		);
-	if (s.type === "webhook")
+	if (s.type === "webhook") {
+		const headersText = Object.entries(s.webhook_headers ?? {})
+			.map(([k, v]) => `${k}: ${v}`)
+			.join("\n");
 		return (
-			<Field>
-				<FieldLabel htmlFor={`${s.key}-url`}>URL</FieldLabel>
-				<Input
-					id={`${s.key}-url`}
-					spellCheck={false}
-					disabled={disabled}
-					placeholder="https://example.com/hooks/mailroom"
-					value={s.url}
-					onChange={(e) => setStep({ url: e.target.value })}
-				/>
-				<FieldDescription>
-					Mailroom posts JSON with the contact, their properties and the event's data. An
-					answer other than 2xx stops the run as failed.
-				</FieldDescription>
-			</Field>
+			<>
+				<Field>
+					<FieldLabel htmlFor={`${s.key}-url`}>Endpoint</FieldLabel>
+					<div className="grid grid-cols-[6rem_minmax(0,1fr)] gap-2">
+						<Select
+							disabled={disabled}
+							value={s.webhook_method ?? "POST"}
+							onValueChange={(v) => setStep({ webhook_method: v as "POST" | "PUT" })}
+						>
+							<SelectTrigger aria-label="HTTP method">
+								<SelectValue />
+							</SelectTrigger>
+							<SelectContent>
+								<SelectItem value="POST">POST</SelectItem>
+								<SelectItem value="PUT">PUT</SelectItem>
+							</SelectContent>
+						</Select>
+						<Input
+							id={`${s.key}-url`}
+							spellCheck={false}
+							disabled={disabled}
+							placeholder="https://example.com/hooks/mailroom"
+							value={s.url}
+							onChange={(e) => setStep({ url: e.target.value })}
+						/>
+					</div>
+					<FieldDescription>
+						HTTPS only (private/localhost hosts blocked). A non-2xx response fails the
+						run.
+					</FieldDescription>
+				</Field>
+				<Field>
+					<FieldLabel htmlFor={`${s.key}-headers`}>Custom headers (optional)</FieldLabel>
+					<Textarea
+						id={`${s.key}-headers`}
+						rows={2}
+						spellCheck={false}
+						disabled={disabled}
+						placeholder={
+							"Authorization: Bearer your_token\nX-Customer: {{{contact.email}}}"
+						}
+						value={headersText}
+						onChange={(e) => {
+							const parsed: Record<string, string> = {};
+							for (const line of e.target.value.split("\n")) {
+								const idx = line.indexOf(":");
+								if (idx > 0) {
+									const k = line.slice(0, idx).trim();
+									const v = line.slice(idx + 1).trim();
+									if (k) parsed[k] = v;
+								}
+							}
+							setStep({
+								webhook_headers: Object.keys(parsed).length ? parsed : undefined,
+							});
+						}}
+						className="font-mono text-xs"
+					/>
+					<FieldDescription>
+						One <code className="text-[11px]">Header: Value</code> per line. Supports{" "}
+						<code className="text-[11px]">{"{{{contact.*}}}"}</code> and{" "}
+						<code className="text-[11px]">{"{{{event.*}}}"}</code> tags.
+					</FieldDescription>
+				</Field>
+				<Field>
+					<FieldLabel htmlFor={`${s.key}-body`}>Custom JSON body (optional)</FieldLabel>
+					<Textarea
+						id={`${s.key}-body`}
+						rows={3}
+						spellCheck={false}
+						disabled={disabled}
+						placeholder={
+							'{"text": "New signup: {{{FIRST_NAME}}} ({{{contact.email}}})"}'
+						}
+						value={s.webhook_body ?? ""}
+						onChange={(e) => setStep({ webhook_body: e.target.value || null })}
+						className="font-mono text-xs"
+					/>
+					<FieldDescription>
+						Leave blank to send Mailroom's default JSON envelope with contact and event
+						data.
+					</FieldDescription>
+				</Field>
+			</>
 		);
+	}
 	if (s.type === "wait")
 		return (
 			<Field>

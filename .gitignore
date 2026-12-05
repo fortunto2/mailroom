@@ -12,3 +12,7 @@ site/demo/
 .mailroom-config.json
 .wrangler.jsonc.orig
 deploy.sh
+
+# Self-hoster local deploy overrides (keeps upstream wrangler.jsonc merges clean)
+wrangler.local.jsonc
+.mailroom-deploy.*

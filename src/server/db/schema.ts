@@ -13,7 +13,7 @@ import type { BrandKit } from "../../lib/brand-kit";
 import type { Block, EmailDoc } from "../../lib/email-doc";
 import type { FileStorage } from "../chat-storage";
 import type { SegmentRules } from "../live-segments";
-import { organization } from "./auth-schema";
+import { organization, user } from "./auth-schema";
 
 export * from "./auth-schema";
 
@@ -216,6 +216,8 @@ export const domains = sqliteTable(
 		move_dkim_tokens: text("move_dkim_tokens", { mode: "json" }).$type<string[]>(),
 		move_status: text("move_status"),
 		move_ses_owned: integer("move_ses_owned", { mode: "boolean" }),
+		/** Automated domain warm-up schedule (src/server/warmup.ts). */
+		warmup: text("warmup", { mode: "json" }).$type<DomainWarmupConfig>(),
 	},
 	(t) => [index("domains_org_idx").on(t.organization_id)],
 );
@@ -346,6 +348,7 @@ export const emails = sqliteTable(
 		index("emails_queue_idx").on(t.send_at).where(sql`status IN ('queued', 'scheduled')`),
 		index("emails_broadcast_idx").on(t.broadcast_id).where(sql`broadcast_id IS NOT NULL`),
 		index("emails_recipient_idx").on(t.organization_id, t.recipient, t.created_at),
+		index("emails_org_sent_idx").on(t.organization_id, t.sent_at),
 	],
 );
 
@@ -559,6 +562,8 @@ export const conversations = sqliteTable(
 		visitor_attributes: text("visitor_attributes", { mode: "json" }).$type<
 			Record<string, string | number | boolean>
 		>(),
+		/** Live visitor session & omnichannel context (page trail, browser/OS, WhatsApp/Telegram IDs). */
+		visitor_context: text("visitor_context", { mode: "json" }).$type<VisitorSessionContext>(),
 		/** Who has it (src/server/inbox-workflow.ts): "user:<id>" | "cred:<id>"; null: nobody. */
 		assignee: text("assignee"),
 		assignee_name: text("assignee_name"),
@@ -1420,12 +1425,15 @@ export const contacts = sqliteTable(
 		pace: text("pace"),
 		/** No broadcasts or automation emails until then (they paused from the preferences page). */
 		paused_until: text("paused_until"),
+		/** Optional B2B Company / Account link (src/server/companies.ts). */
+		company_id: text("company_id"),
 		created_at: text("created_at").notNull(),
 		updated_at: text("updated_at").notNull(),
 	},
 	(t) => [
 		uniqueIndex("contacts_email_uidx").on(t.organization_id, t.email),
 		index("contacts_org_created_idx").on(t.organization_id, t.created_at),
+		index("contacts_company_idx").on(t.company_id),
 		uniqueIndex("contacts_referral_uidx")
 			.on(t.referral_code)
 			.where(sql`referral_code IS NOT NULL`),
@@ -1885,6 +1893,20 @@ export type AutomationStep =
 			equals?: string | number | null;
 			/** The contact opened (or clicked) the run's last email. */
 			engaged?: "opened" | "clicked" | null;
+			poll_broadcast_id?: string | null;
+			poll_id?: string | null;
+			poll_answer?: number | null;
+			survey_id?: string | null;
+			survey_answer?:
+				| "any"
+				| "promoter"
+				| "passive"
+				| "detractor"
+				| "at_least"
+				| "at_most"
+				| "choice"
+				| null;
+			survey_value?: number | null;
 			no?: AutomationStep[] | null;
 	  }
 	/** Adds the contact to a segment, or takes them out of it. */
@@ -1910,8 +1932,14 @@ export type AutomationStep =
 	| { type: "topic"; topic_id: string; value: "opt_in" | "opt_out" }
 	/** Subscribes the contact to a newsletter (its segment and topic), or takes them off it. */
 	| { type: "newsletter"; newsletter_id: string; action: "subscribe" | "remove" }
-	/** Posts the contact (and the event's data) to a URL. */
-	| { type: "webhook"; url: string }
+	/** Posts the contact (and the event's data) or a custom JSON payload to an HTTPS URL. */
+	| {
+			type: "webhook";
+			url: string;
+			method?: "POST" | "PUT";
+			headers?: Record<string, string>;
+			body?: string | null;
+	  }
 	/** Sends a short email written right here, without a template. */
 	| { type: "email"; from: string; subject: string; body: string }
 	/** Adds to (or takes from) a number property: a score. */
@@ -2069,6 +2097,19 @@ export const organizationSettings = sqliteTable("organization_settings", {
 	/** Frequency cap: at most cap_count broadcasts per person in cap_days (null: no cap). */
 	cap_count: integer("cap_count"),
 	cap_days: integer("cap_days"),
+	updated_at: text("updated_at").notNull(),
+});
+
+/** A person's own preferences across organizations (not any one organization's). */
+export const userSettings = sqliteTable("user_settings", {
+	user_id: text("user_id")
+		.primaryKey()
+		.references(() => user.id, { onDelete: "cascade" }),
+	/**
+	 * Combine every organization's weekly digest into one Monday email instead of sending one per
+	 * organization (src/server/digest.ts). Off by default.
+	 */
+	combine_digests: integer("combine_digests", { mode: "boolean" }).notNull().default(false),
 	updated_at: text("updated_at").notNull(),
 });
 
@@ -2372,6 +2413,23 @@ export const helpArticles = sqliteTable(
 		/** The words, for search. */
 		text: text("text").notNull().default(""),
 		status: text("status").notNull().default("draft"),
+		/** Primary language code (e.g. "en", "es"). */
+		locale: text("locale").notNull().default("en"),
+		/** Localized variants keyed by BCP-47 language tag. */
+		translations: text("translations", { mode: "json" }).$type<
+			Record<
+				string,
+				{
+					title: string;
+					description?: string | null;
+					category?: string | null;
+					design?: EmailDoc | null;
+					html: string;
+					text: string;
+					updated_at?: string;
+				}
+			>
+		>(),
 		views: integer("views").notNull().default(0),
 		helpful: integer("helpful").notNull().default(0),
 		unhelpful: integer("unhelpful").notNull().default(0),
@@ -2461,4 +2519,415 @@ export const surveyResponses = sqliteTable(
 		index("survey_responses_survey_idx").on(t.survey_id, t.updated_at),
 		index("survey_responses_contact_idx").on(t.contact_id),
 	],
+);
+
+/**
+ * Optional BYO-key AI assistant settings per organization (src/server/ai.ts): powers the Inbox
+ * Copilot (draft replies, thread summaries, tone polish) and optional auto-drafter / Fin-style
+ * auto-responder grounded in the brand's Help Center and saved replies.
+ */
+export const orgAiSettings = sqliteTable("org_ai_settings", {
+	organization_id: text("organization_id")
+		.primaryKey()
+		.references(() => organization.id, { onDelete: "cascade" }),
+	/** "anthropic" | "openai" | "compatible" */
+	provider: text("provider").notNull().default("anthropic"),
+	model: text("model").notNull().default("claude-sonnet-4-5"),
+	/** Optional base URL for OpenAI-compatible providers (OpenRouter, Workers AI, Ollama…). */
+	base_url: text("base_url"),
+	/** AES-GCM encrypted API key (derived from BETTER_AUTH_SECRET). */
+	api_key_encrypted: text("api_key_encrypted"),
+	/** Last 4 characters to show a key is saved without exposing it. */
+	api_key_hint: text("api_key_hint"),
+	copilot_enabled: integer("copilot_enabled", { mode: "boolean" }).notNull().default(true),
+	/** "off" | "draft" (auto-draft for approval) | "reply" (auto-reply when confident, else hand off) */
+	auto_mode: text("auto_mode").notNull().default("off"),
+	system_prompt: text("system_prompt"),
+	updated_by: text("updated_by"),
+	updated_at: text("updated_at").notNull(),
+});
+
+/**
+ * Slack, Discord or generic webhook alert channels per organization (src/server/team-alerts.ts)
+ * for real-time live chat, inbound email, SLA warning/breach, note mention & sending alerts.
+ */
+export const orgAlertChannels = sqliteTable(
+	"org_alert_channels",
+	{
+		id: text("id").primaryKey(),
+		organization_id: text("organization_id")
+			.notNull()
+			.references(() => organization.id, { onDelete: "cascade" }),
+		/** "slack" | "discord" | "webhook" */
+		kind: text("kind").notNull().default("slack"),
+		name: text("name").notNull(),
+		/** AES-GCM encrypted webhook URL. */
+		webhook_url_encrypted: text("webhook_url_encrypted").notNull(),
+		/** Safe masked preview (e.g. "hooks.slack.com/…a1b2"). */
+		url_hint: text("url_hint").notNull(),
+		/** Subscribed event names. */
+		events: text("events", { mode: "json" }).$type<string[]>().notNull().default([]),
+		enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
+		last_sent_at: text("last_sent_at"),
+		last_error: text("last_error"),
+		created_by: text("created_by"),
+		created_at: text("created_at").notNull(),
+		updated_at: text("updated_at").notNull(),
+	},
+	(t) => [index("org_alert_channels_org_idx").on(t.organization_id)],
+);
+
+export type InboxMacroActions = {
+	add_tags?: string[];
+	remove_tags?: string[];
+	priority?: "urgent" | "high" | "normal" | "low" | null;
+	assignee?: string | null;
+	status?: "open" | "resolved" | null;
+	snooze_hours?: number | null;
+};
+
+/** Multi-action inbox macros: insert reply/note + tag + assign + priority + resolve/snooze in one click. */
+export const inboxMacros = sqliteTable(
+	"inbox_macros",
+	{
+		id: text("id").primaryKey(),
+		/** Brand id. */
+		organization_id: orgId(),
+		inbox_id: text("inbox_id").references(() => inboxes.id, { onDelete: "cascade" }),
+		name: text("name").notNull(),
+		shortcut: text("shortcut"),
+		reply_text: text("reply_text"),
+		note_text: text("note_text"),
+		actions: text("actions", { mode: "json" }).$type<InboxMacroActions>().notNull().default({}),
+		uses: integer("uses").notNull().default(0),
+		created_by: text("created_by"),
+		created_at: text("created_at").notNull(),
+		updated_at: text("updated_at").notNull(),
+	},
+	(t) => [index("inbox_macros_org_idx").on(t.organization_id, t.inbox_id)],
+);
+
+export type InboxViewFilters = {
+	view?: string;
+	brand?: string;
+	inbox?: string;
+	tag?: string;
+	priority?: string;
+	assignee?: string;
+	unread?: boolean;
+	q?: string;
+};
+
+/** Custom saved Inbox views (pinned filter presets, shared with the org or personal). */
+export const inboxViews = sqliteTable(
+	"inbox_views",
+	{
+		id: text("id").primaryKey(),
+		organization_id: text("organization_id")
+			.notNull()
+			.references(() => organization.id, { onDelete: "cascade" }),
+		name: text("name").notNull(),
+		color: text("color"),
+		filters: text("filters", { mode: "json" }).$type<InboxViewFilters>().notNull().default({}),
+		shared: integer("shared", { mode: "boolean" }).notNull().default(true),
+		created_by: text("created_by"),
+		created_at: text("created_at").notNull(),
+		updated_at: text("updated_at").notNull(),
+	},
+	(t) => [index("inbox_views_org_idx").on(t.organization_id)],
+);
+
+/** B2B Companies / Accounts (src/server/companies.ts): group contacts by domain, track plan & MRR. */
+export const companies = sqliteTable(
+	"companies",
+	{
+		id: text("id").primaryKey(),
+		/** Brand id. */
+		organization_id: orgId(),
+		name: text("name").notNull(),
+		/** Lowercase company domain (e.g. "acme.com"); auto-matches contacts with @acme.com. */
+		domain: text("domain"),
+		plan: text("plan"),
+		/** Monthly recurring revenue in major units (e.g. USD). */
+		mrr: real("mrr"),
+		seats: integer("seats"),
+		renewal_at: text("renewal_at"),
+		website: text("website"),
+		notes: text("notes"),
+		properties: text("properties", { mode: "json" }).$type<Record<string, string | number>>(),
+		created_at: text("created_at").notNull(),
+		updated_at: text("updated_at").notNull(),
+	},
+	(t) => [
+		index("companies_org_idx").on(t.organization_id, t.updated_at),
+		uniqueIndex("companies_domain_uidx")
+			.on(t.organization_id, t.domain)
+			.where(sql`domain IS NOT NULL`),
+	],
+);
+
+/** Native Stripe / Polar / LemonSqueezy webhook connectors (src/server/billing-connectors.ts). */
+export const billingConnectors = sqliteTable(
+	"billing_connectors",
+	{
+		id: text("id").primaryKey(),
+		/** Brand id. */
+		organization_id: orgId(),
+		/** "stripe" | "polar" | "lemonsqueezy" */
+		provider: text("provider").notNull(),
+		name: text("name").notNull(),
+		secret_encrypted: text("secret_encrypted").notNull(),
+		secret_hint: text("secret_hint").notNull(),
+		enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
+		events_processed: integer("events_processed").notNull().default(0),
+		last_event_at: text("last_event_at"),
+		last_error: text("last_error"),
+		created_by: text("created_by"),
+		created_at: text("created_at").notNull(),
+		updated_at: text("updated_at").notNull(),
+	},
+	(t) => [index("billing_connectors_org_idx").on(t.organization_id)],
+);
+
+/** Links between Inbox conversations and external GitHub / Linear issues (src/server/issue-links.ts). */
+export const conversationIssues = sqliteTable(
+	"conversation_issues",
+	{
+		id: text("id").primaryKey(),
+		/** Brand id. */
+		organization_id: orgId(),
+		conversation_id: text("conversation_id")
+			.notNull()
+			.references(() => conversations.id, { onDelete: "cascade" }),
+		/** "github" | "linear" | "url" */
+		provider: text("provider").notNull().default("github"),
+		/** Normalized key: "owner/repo#123" for GitHub, "ENG-42" for Linear, or URL. */
+		external_id: text("external_id").notNull(),
+		title: text("title").notNull(),
+		url: text("url").notNull(),
+		/** "open" | "closed" */
+		status: text("status").notNull().default("open"),
+		reopen_on_close: integer("reopen_on_close", { mode: "boolean" }).notNull().default(true),
+		created_by: text("created_by"),
+		created_at: text("created_at").notNull(),
+		updated_at: text("updated_at").notNull(),
+	},
+	(t) => [
+		index("conversation_issues_conv_idx").on(t.conversation_id),
+		index("conversation_issues_ext_idx").on(t.organization_id, t.provider, t.external_id),
+	],
+);
+
+/** Inbound integration signing secrets (GitHub, Linear, two-way Slack, WhatsApp Cloud API). */
+export const orgWebhookIntegrations = sqliteTable(
+	"org_webhook_integrations",
+	{
+		organization_id: text("organization_id")
+			.notNull()
+			.references(() => organization.id, { onDelete: "cascade" }),
+		/** "github" | "linear" | "slack" | "whatsapp" */
+		kind: text("kind").notNull(),
+		secret_encrypted: text("secret_encrypted"),
+		secret_hint: text("secret_hint"),
+		config: text("config", { mode: "json" }).$type<Record<string, string>>(),
+		enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
+		updated_by: text("updated_by"),
+		updated_at: text("updated_at").notNull(),
+	},
+	(t) => [primaryKey({ columns: [t.organization_id, t.kind] })],
+);
+
+/** Emoji reaction counters for widget Changelog / Newsfeed items. */
+export const changelogReactions = sqliteTable(
+	"changelog_reactions",
+	{
+		broadcast_id: text("broadcast_id").notNull(),
+		emoji: text("emoji").notNull(),
+		count: integer("count").notNull().default(0),
+	},
+	(t) => [primaryKey({ columns: [t.broadcast_id, t.emoji] })],
+);
+
+/** Optional pluggable email transport per brand (Resend / Postmark alongside Amazon SES). */
+export const brandTransports = sqliteTable("brand_transports", {
+	organization_id: text("organization_id")
+		.primaryKey()
+		.references(() => organization.id, { onDelete: "cascade" }),
+	/** "ses" | "resend" | "postmark" */
+	provider: text("provider").notNull().default("ses"),
+	api_key_encrypted: text("api_key_encrypted"),
+	api_key_hint: text("api_key_hint"),
+	enabled: integer("enabled", { mode: "boolean" }).notNull().default(false),
+	updated_by: text("updated_by"),
+	updated_at: text("updated_at").notNull(),
+});
+
+// ── Mailroom 3.0 types & tables ──────────────────────────────────────────────
+
+export type VisitorTrailPoint = { path: string; title?: string; at: string };
+export type VisitorSessionContext = {
+	page?: string;
+	title?: string;
+	trail?: VisitorTrailPoint[];
+	browser?: string;
+	os?: string;
+	timezone?: string;
+	viewport?: string;
+	updated_at?: string;
+	/** Omnichannel routing metadata (WhatsApp phone / Telegram chat id). */
+	external_channel?: "whatsapp" | "telegram";
+	external_chat_id?: string;
+	external_phone?: string;
+	external_username?: string;
+};
+
+export type DomainWarmupConfig = {
+	enabled: boolean;
+	start_date: string;
+	daily_start: number;
+	daily_max: number;
+	ramp_days: number;
+	pause_bounce_rate?: number;
+};
+
+/** External AI knowledge sources (docs URL, sitemap, or Markdown) grounded into AI Copilot & Auto-Responder. */
+export const aiKnowledgeSources = sqliteTable(
+	"ai_knowledge_sources",
+	{
+		id: text("id").primaryKey(),
+		organization_id: orgId(),
+		/** "url" | "sitemap" | "markdown" */
+		kind: text("kind").notNull().default("url"),
+		title: text("title").notNull(),
+		url: text("url"),
+		content: text("content"),
+		chunks_count: integer("chunks_count").notNull().default(0),
+		/** "ready" | "error" */
+		status: text("status").notNull().default("ready"),
+		last_error: text("last_error"),
+		last_synced_at: text("last_synced_at"),
+		created_at: text("created_at").notNull(),
+		updated_at: text("updated_at").notNull(),
+	},
+	(t) => [index("ai_knowledge_sources_org_idx").on(t.organization_id, t.updated_at)],
+);
+
+/** Indexed text chunks extracted from aiKnowledgeSources. */
+export const aiKnowledgeChunks = sqliteTable(
+	"ai_knowledge_chunks",
+	{
+		id: text("id").primaryKey(),
+		source_id: text("source_id")
+			.notNull()
+			.references(() => aiKnowledgeSources.id, { onDelete: "cascade" }),
+		organization_id: orgId(),
+		title: text("title").notNull(),
+		url: text("url"),
+		content: text("content").notNull(),
+		created_at: text("created_at").notNull(),
+	},
+	(t) => [index("ai_knowledge_chunks_org_idx").on(t.organization_id, t.source_id)],
+);
+
+/** Custom HTTP tools the AI Agent can invoke during support conversations (e.g. look up order). */
+export const aiActions = sqliteTable(
+	"ai_actions",
+	{
+		id: text("id").primaryKey(),
+		organization_id: orgId(),
+		/** Tool slug, e.g. "lookup_order" */
+		name: text("name").notNull(),
+		description: text("description").notNull(),
+		/** "GET" | "POST" */
+		method: text("method").notNull().default("GET"),
+		/** HTTPS URL template with {{param}} placeholders */
+		url: text("url").notNull(),
+		/** Encrypted JSON Record<string,string> headers */
+		headers_encrypted: text("headers_encrypted"),
+		body_template: text("body_template"),
+		enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
+		created_at: text("created_at").notNull(),
+		updated_at: text("updated_at").notNull(),
+	},
+	(t) => [index("ai_actions_org_idx").on(t.organization_id)],
+);
+
+/** Public Status Page components (API, Dashboard, Webhooks, etc.). */
+export const statusComponents = sqliteTable(
+	"status_components",
+	{
+		id: text("id").primaryKey(),
+		organization_id: orgId(),
+		name: text("name").notNull(),
+		description: text("description"),
+		/** "operational" | "degraded" | "partial_outage" | "major_outage" */
+		status: text("status").notNull().default("operational"),
+		position: integer("position").notNull().default(0),
+		created_at: text("created_at").notNull(),
+		updated_at: text("updated_at").notNull(),
+	},
+	(t) => [index("status_components_org_idx").on(t.organization_id, t.position)],
+);
+
+/** Public Status Page incidents (also surfaced as live outage banners in Chat Widget & Help Center). */
+export const statusIncidents = sqliteTable(
+	"status_incidents",
+	{
+		id: text("id").primaryKey(),
+		organization_id: orgId(),
+		title: text("title").notNull(),
+		/** "none" | "minor" | "major" | "critical" */
+		impact: text("impact").notNull().default("minor"),
+		/** "investigating" | "identified" | "monitoring" | "resolved" */
+		status: text("status").notNull().default("investigating"),
+		component_ids: text("component_ids", { mode: "json" }).$type<string[]>(),
+		resolved_at: text("resolved_at"),
+		created_at: text("created_at").notNull(),
+		updated_at: text("updated_at").notNull(),
+	},
+	(t) => [index("status_incidents_org_idx").on(t.organization_id, t.created_at)],
+);
+
+/** Timeline updates posted on a status incident. */
+export const statusIncidentUpdates = sqliteTable(
+	"status_incident_updates",
+	{
+		id: text("id").primaryKey(),
+		incident_id: text("incident_id")
+			.notNull()
+			.references(() => statusIncidents.id, { onDelete: "cascade" }),
+		status: text("status").notNull(),
+		message: text("message").notNull(),
+		created_by: text("created_by"),
+		created_at: text("created_at").notNull(),
+	},
+	(t) => [index("status_incident_updates_inc_idx").on(t.incident_id, t.created_at)],
+);
+
+/** Per-organization opt-in settings for public Status Page (/status/<slug>) & B2B Support Portal (/portal/<slug>). */
+export const orgPublicPages = sqliteTable("org_public_pages", {
+	organization_id: text("organization_id")
+		.primaryKey()
+		.references(() => organization.id, { onDelete: "cascade" }),
+	status_page_enabled: integer("status_page_enabled", { mode: "boolean" })
+		.notNull()
+		.default(false),
+	portal_enabled: integer("portal_enabled", { mode: "boolean" }).notNull().default(false),
+	updated_at: text("updated_at").notNull(),
+});
+
+/** Passwordless magic-link login tokens (single-use) and session tokens for the B2B Customer Support Portal (/portal/<slug>). */
+export const portalTokens = sqliteTable(
+	"portal_tokens",
+	{
+		token_hash: text("token_hash").primaryKey(),
+		organization_id: orgId(),
+		/** "login" (single-use email link) | "session" (HttpOnly browser cookie). */
+		kind: text("kind").notNull().default("login"),
+		email: text("email").notNull(),
+		company_id: text("company_id"),
+		expires_at: text("expires_at").notNull(),
+		created_at: text("created_at").notNull(),
+	},
+	(t) => [index("portal_tokens_org_email_idx").on(t.organization_id, t.email)],
 );

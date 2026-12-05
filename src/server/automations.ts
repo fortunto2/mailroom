@@ -118,6 +118,14 @@ const conditionStep = z.object({
 	property: z.string().nullish(),
 	equals: z.union([z.string(), z.number()]).nullish(),
 	engaged: z.enum(["opened", "clicked"]).nullish(),
+	poll_broadcast_id: z.string().nullish(),
+	poll_id: z.string().nullish(),
+	poll_answer: z.number().int().min(0).max(20).nullish(),
+	survey_id: z.string().nullish(),
+	survey_answer: z
+		.enum(["any", "promoter", "passive", "detractor", "at_least", "at_most", "choice"])
+		.nullish(),
+	survey_value: z.number().int().min(0).max(10).nullish(),
 });
 
 const leaf = z.discriminatedUnion("type", [
@@ -176,6 +184,12 @@ const leaf = z.discriminatedUnion("type", [
 			.url()
 			.max(2000)
 			.refine((u) => u.startsWith("https://"), "the URL must use https"),
+		method: z.enum(["POST", "PUT"]).optional(),
+		headers: z
+			.record(z.string().trim().min(1).max(64), z.string().max(1000))
+			.refine((h) => Object.keys(h).length <= 10, "up to 10 custom headers")
+			.optional(),
+		body: z.string().max(16_000).nullish(),
 	}),
 	z.object({
 		type: z.literal("email"),
@@ -283,14 +297,33 @@ function normalize(s: StepIn, depth: number): AutomationStep {
 	if (s.type === "segment")
 		return { type: "segment", action: s.action, segment_id: s.segment_id };
 	if (s.type === "property") return { type: "property", key: s.key, value: s.value };
-	if (!s.segment_id && !s.property && !s.engaged)
-		throw validation("A condition step needs segment_id, property or engaged");
+	if (
+		!s.segment_id &&
+		!s.property &&
+		!s.engaged &&
+		!s.poll_broadcast_id &&
+		!s.poll_id &&
+		!s.survey_id
+	)
+		throw validation(
+			"A condition step needs segment_id, property, engaged, poll_broadcast_id/poll_id or survey_id",
+		);
 	return {
 		type: "condition",
 		segment_id: s.segment_id || null,
 		property: s.property || null,
 		equals: s.equals ?? null,
 		engaged: s.engaged ?? null,
+		...(s.poll_broadcast_id ? { poll_broadcast_id: s.poll_broadcast_id } : {}),
+		...(s.poll_id ? { poll_id: s.poll_id } : {}),
+		...(s.poll_answer !== null && s.poll_answer !== undefined
+			? { poll_answer: s.poll_answer }
+			: {}),
+		...(s.survey_id ? { survey_id: s.survey_id } : {}),
+		...(s.survey_answer ? { survey_answer: s.survey_answer } : {}),
+		...(s.survey_value !== null && s.survey_value !== undefined
+			? { survey_value: s.survey_value }
+			: {}),
 		...no(s.no),
 	};
 }
@@ -325,6 +358,8 @@ async function check(brand: string, t: AutomationTrigger, steps: AutomationStep[
 				throw validation(`steps[${i}]: give a from (the template has no default From)`);
 		}
 		if (s.type === "condition" && s.segment_id) await segmentOf(brand, s.segment_id);
+		if (s.type === "condition" && s.survey_id)
+			await owned(schema.surveys, brand, s.survey_id, `steps[${i}].survey_id`);
 		if (s.type === "segment" && s.segment_id) await listSegmentOf(brand, s.segment_id);
 		if (s.type === "topic")
 			await owned(schema.topics, brand, s.topic_id, `steps[${i}].topic_id`);
@@ -355,7 +390,8 @@ async function owned(
 		| typeof schema.topics
 		| typeof schema.newsletters
 		| typeof schema.signupForms
-		| typeof schema.inboxes,
+		| typeof schema.inboxes
+		| typeof schema.surveys,
 	brand: string,
 	id: string,
 	field: string,
@@ -1142,6 +1178,53 @@ async function holds(
 			.get();
 		if (!(s.engaged === "clicked" ? e?.clicked : e?.opened || e?.clicked)) return false;
 	}
+	if (s.poll_broadcast_id || s.poll_id) {
+		const vote = await db
+			.select({ answer: schema.pollVotes.answer })
+			.from(schema.pollVotes)
+			.where(
+				and(
+					eq(schema.pollVotes.contact_id, contact.id),
+					s.poll_broadcast_id
+						? eq(schema.pollVotes.broadcast_id, s.poll_broadcast_id)
+						: undefined,
+					s.poll_id ? eq(schema.pollVotes.poll_id, s.poll_id) : undefined,
+				),
+			)
+			.orderBy(desc(schema.pollVotes.created_at))
+			.limit(1)
+			.get();
+		if (!vote) return false;
+		if (s.poll_answer !== null && s.poll_answer !== undefined && vote.answer !== s.poll_answer)
+			return false;
+	}
+	if (s.survey_id) {
+		const latest = await db
+			.select({ score: schema.surveyResponses.score })
+			.from(schema.surveyResponses)
+			.where(
+				and(
+					eq(schema.surveyResponses.contact_id, contact.id),
+					eq(schema.surveyResponses.survey_id, s.survey_id),
+				),
+			)
+			.orderBy(desc(schema.surveyResponses.updated_at))
+			.limit(1)
+			.get();
+		if (!latest) return false;
+		const ans = s.survey_answer ?? "any";
+		const v = s.survey_value ?? 0;
+		const score = latest.score;
+		if (ans !== "any" && score === null) return false;
+		if (score !== null) {
+			if (ans === "promoter" && score < 9) return false;
+			if (ans === "passive" && (score < 7 || score > 8)) return false;
+			if (ans === "detractor" && score > 6) return false;
+			if (ans === "at_least" && score < v) return false;
+			if (ans === "at_most" && score > v) return false;
+			if (ans === "choice" && score !== v) return false;
+		}
+	}
 	return true;
 }
 
@@ -1293,7 +1376,7 @@ async function actStep(
 			await conversationStep(brand, contact, s, now);
 			return;
 		case "webhook":
-			await callWebhook(x, run, contact, s.url, now);
+			await callWebhook(x, run, contact, s, now);
 			return;
 	}
 }
@@ -1420,31 +1503,121 @@ async function conversationStep(
 			.where(eq(cv.id, x.id));
 }
 
-/** Posts the contact and the run's event data to the step's URL; a refusal fails the run. */
+function isPrivateIpv4Octets(a: number, b: number, c: number, d: number): boolean {
+	if (a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255) return true;
+	if (a === 0) return true; // 0.0.0.0/8
+	if (a === 10) return true; // 10.0.0.0/8
+	if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT / Tailscale)
+	if (a === 127) return true; // 127.0.0.0/8
+	if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / cloud metadata)
+	if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+	if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24
+	if (a === 192 && b === 168) return true; // 192.168.0.0/16
+	if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15
+	if (a >= 224) return true; // multicast & reserved
+	return false;
+}
+
+/** Blocks private/loopback/link-local/CGNAT hosts from outbound webhooks & crawlers (SSRF guard). */
+export function isPrivateWebhookHost(rawUrl: string): boolean {
+	try {
+		const u = new URL(rawUrl);
+		if (u.protocol !== "http:" && u.protocol !== "https:") return true;
+		const h = u.hostname
+			.toLowerCase()
+			.replace(/^\[|\]$/g, "")
+			.replace(/\.$/, "");
+		if (
+			!h ||
+			h === "localhost" ||
+			h.endsWith(".localhost") ||
+			h.endsWith(".local") ||
+			h.endsWith(".internal") ||
+			h === "metadata" ||
+			h === "::" ||
+			h === "::1" ||
+			/^\d+$/.test(h) ||
+			/^0x[0-9a-f]+$/i.test(h)
+		)
+			return true;
+
+		// Dotted IPv4 (including octal/hex octet attempts)
+		const v4 = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(h);
+		if (v4) {
+			return isPrivateIpv4Octets(Number(v4[1]), Number(v4[2]), Number(v4[3]), Number(v4[4]));
+		}
+
+		// IPv6 checks (including IPv4-mapped ::ffff:a.b.c.d and URL-normalized ::ffff:xxxx:xxxx)
+		if (h.includes(":")) {
+			const mappedDotted = /^::ffff:(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(h);
+			if (mappedDotted) {
+				return isPrivateIpv4Octets(
+					Number(mappedDotted[1]),
+					Number(mappedDotted[2]),
+					Number(mappedDotted[3]),
+					Number(mappedDotted[4]),
+				);
+			}
+			const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(h);
+			if (mappedHex) {
+				const hi = Number.parseInt(mappedHex[1] ?? "0", 16);
+				const lo = Number.parseInt(mappedHex[2] ?? "0", 16);
+				return isPrivateIpv4Octets(hi >> 8, hi & 255, lo >> 8, lo & 255);
+			}
+			if (
+				/^(fc|fd|ff)/i.test(h) ||
+				/^fe[89ab][0-9a-f]/i.test(h) ||
+				/^0*:0*:0*:0*:0*:0*:0*:[01]$/.test(h)
+			) {
+				return true;
+			}
+		}
+		return false;
+	} catch {
+		return true;
+	}
+}
+
+/** Posts the contact and the run's event data (or custom template payload) to the step's URL. */
 async function callWebhook(
 	x: Automation,
 	run: AutomationRun,
 	contact: Contact,
-	url: string,
+	s: Extract<AutomationStep, { type: "webhook" }>,
 	now: number,
 ) {
-	const res = await fetch(url, {
-		method: "POST",
-		headers: { "content-type": "application/json", "user-agent": "Mailroom-Automations" },
-		body: JSON.stringify({
-			type: "automation.step",
-			created_at: iso(now),
-			automation: { id: x.id, name: x.name },
-			run_id: run.id,
-			contact: {
-				id: contact.id,
-				email: contact.email,
-				first_name: contact.first_name,
-				last_name: contact.last_name,
-				properties: contact.properties ?? {},
-			},
-			data: run.data ?? null,
-		}),
+	if (isPrivateWebhookHost(s.url))
+		throw new Error("Refused to call a private or localhost webhook URL");
+	const values = await runValues(x, run, contact);
+	const headers: Record<string, string> = {
+		"content-type": "application/json",
+		"user-agent": "Mailroom-Automations",
+	};
+	for (const [k, v] of Object.entries(s.headers ?? {})) {
+		const lk = k.toLowerCase();
+		if (lk === "host" || lk === "content-length") continue;
+		headers[k] = fill(v, values);
+	}
+	const payload = s.body?.trim()
+		? fill(s.body, values)
+		: JSON.stringify({
+				type: "automation.step",
+				created_at: iso(now),
+				automation: { id: x.id, name: x.name },
+				run_id: run.id,
+				contact: {
+					id: contact.id,
+					email: contact.email,
+					first_name: contact.first_name,
+					last_name: contact.last_name,
+					properties: contact.properties ?? {},
+				},
+				data: run.data ?? null,
+			});
+	const res = await fetch(s.url, {
+		method: s.method ?? "POST",
+		headers,
+		body: payload,
 		redirect: "manual",
 		signal: AbortSignal.timeout(10_000),
 	});
@@ -1704,6 +1877,205 @@ export async function cancelRun(brand: string, runId: string, now = Date.now()) 
 		.returning();
 	if (!row) throw new ApiError(409, "not_active", "This run isn't under way");
 	return row;
+}
+
+export interface DryRunStep {
+	step: number;
+	type: string;
+	outcome: "would_run" | "would_wait" | "branch_yes" | "branch_no" | "would_skip" | "would_exit";
+	detail: string;
+}
+
+/**
+ * Simulates an automation for one contact (by email) without sending emails or changing data.
+ * Evaluates real segment membership, contact properties, quiet mode, and branch paths.
+ */
+export async function simulateAutomation(
+	brands: string | string[],
+	automationId: string,
+	email: string,
+	now = Date.now(),
+) {
+	const x = await getAutomation(brands, automationId);
+	const cleanEmail = email.trim().toLowerCase();
+	if (!cleanEmail?.includes("@")) throw validation("email: enter a contact's email address");
+	const found = await db
+		.select()
+		.from(schema.contacts)
+		.where(
+			and(
+				eq(schema.contacts.organization_id, x.organization_id),
+				eq(schema.contacts.email, cleanEmail),
+			),
+		)
+		.get();
+	const contact: Contact = found ?? {
+		id: "dry-run-contact",
+		organization_id: x.organization_id,
+		email: cleanEmail,
+		first_name: null,
+		last_name: null,
+		unsubscribed: false,
+		unsubscribed_at: null,
+		properties: {},
+		source: "dry_run",
+		source_detail: null,
+		referred_by: null,
+		referral_code: null,
+		referrals: 0,
+		timezone: null,
+		pace: null,
+		paused_until: null,
+		company_id: null,
+		created_at: iso(now),
+		updated_at: iso(now),
+	};
+	const quiet = found ? await quietNow(x, contact, now) : false;
+	const fakeRun: AutomationRun = {
+		id: "dry-run",
+		organization_id: x.organization_id,
+		automation_id: x.id,
+		contact_id: contact.id,
+		status: "active",
+		step: 0,
+		path: null,
+		next_at: iso(now),
+		last_email_id: null,
+		waiting_for: null,
+		waiting_since: null,
+		data: null,
+		converted_at: null,
+		locked_until: null,
+		error: null,
+		created_at: iso(now),
+		updated_at: iso(now),
+	};
+
+	const trace: DryRunStep[] = [];
+	let path: number[] = [0];
+	let outcome: "complete" | "exited" = "complete";
+	const next = () => {
+		path = [...path.slice(0, -1), (path.at(-1) ?? 0) + 1];
+	};
+
+	for (let n = 0; n < 40; n++) {
+		const s = stepsAt(x.steps, path)?.[path.at(-1) ?? 0];
+		if (!s) break;
+		if (s.type === "wait") {
+			trace.push({
+				step: n + 1,
+				type: s.type,
+				outcome: "would_wait",
+				detail: `Wait ${s.minutes >= 1440 ? `${Math.round(s.minutes / 1440)}d` : s.minutes >= 60 ? `${Math.round(s.minutes / 60)}h` : `${s.minutes}m`}`,
+			});
+			next();
+			continue;
+		}
+		if (s.type === "send" || s.type === "email") {
+			if (contact.unsubscribed) {
+				trace.push({
+					step: n + 1,
+					type: s.type,
+					outcome: "would_exit",
+					detail: "Exits: contact is unsubscribed",
+				});
+				outcome = "exited";
+				break;
+			}
+			if (quiet) {
+				trace.push({
+					step: n + 1,
+					type: s.type,
+					outcome: "would_skip",
+					detail: "Skipped: contact is paused or in quiet mode",
+				});
+			} else {
+				trace.push({
+					step: n + 1,
+					type: s.type,
+					outcome: "would_run",
+					detail:
+						s.type === "send"
+							? `Send template ${s.template_id}`
+							: `Send email “${s.subject || "(no subject)"}”`,
+				});
+			}
+			next();
+			continue;
+		}
+		if (s.type === "wait_event") {
+			trace.push({
+				step: n + 1,
+				type: s.type,
+				outcome: "would_wait",
+				detail: `Wait up to ${s.minutes}m for event “${s.event}” (assuming yes path)`,
+			});
+			next();
+			continue;
+		}
+		if (s.type === "split") {
+			const yes = splitSide(contact.id, path, s.percent);
+			trace.push({
+				step: n + 1,
+				type: s.type,
+				outcome: yes ? "branch_yes" : "branch_no",
+				detail: `A/B split (${s.percent}% / ${100 - s.percent}%) → ${yes ? "Path A" : "Path B"}`,
+			});
+			if (yes) next();
+			else if (s.no?.length) path = [...path, 0];
+			else {
+				outcome = "exited";
+				break;
+			}
+			continue;
+		}
+		if (s.type === "condition") {
+			const yes = found ? await holds(fakeRun, contact, s) : false;
+			const condDesc = s.segment_id
+				? `in segment ${s.segment_id}`
+				: s.property
+					? `property ${s.property}${s.equals !== undefined ? ` = ${s.equals}` : ""}`
+					: s.engaged
+						? `engaged (${s.engaged})`
+						: s.poll_broadcast_id || s.poll_id
+							? `poll ${s.poll_id ?? s.poll_broadcast_id}${s.poll_answer !== null && s.poll_answer !== undefined ? ` = #${s.poll_answer}` : ""}`
+							: s.survey_id
+								? `survey ${s.survey_id} (${s.survey_answer ?? "any"})`
+								: "condition";
+			trace.push({
+				step: n + 1,
+				type: s.type,
+				outcome: yes ? "branch_yes" : "branch_no",
+				detail: `If ${condDesc} → ${yes ? "Yes branch" : "No branch"}`,
+			});
+			if (yes) next();
+			else if (s.no?.length) path = [...path, 0];
+			else {
+				outcome = "exited";
+				break;
+			}
+			continue;
+		}
+		trace.push({
+			step: n + 1,
+			type: s.type,
+			outcome: "would_run",
+			detail: `Run ${s.type} action`,
+		});
+		next();
+	}
+
+	return {
+		automation_id: x.id,
+		contact: {
+			email: cleanEmail,
+			exists: Boolean(found),
+			unsubscribed: contact.unsubscribed,
+			quiet,
+		},
+		outcome,
+		steps: trace,
+	};
 }
 
 /** How many runs are in each state, and the latest ones with their contacts. */

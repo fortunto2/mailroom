@@ -637,6 +637,8 @@ export async function addNote(actor: InboxActor, x: Conversation, raw: unknown, 
 		updated_at: iso(now),
 	};
 	await db.insert(n).values(row);
+	const { notifyInboxChange } = await import("./inbox-live");
+	await notifyInboxChange(x.organization_id, { kind: "note", conversation_id: x.id });
 	await logInbox(actor, {
 		brandId: x.organization_id,
 		inboxId: x.inbox_id,
@@ -656,6 +658,19 @@ export async function addNote(actor: InboxActor, x: Conversation, raw: unknown, 
 				`${actor.name} mentioned you in a note on "${x.subject || "(no subject)"}":`,
 				v.text.slice(0, 600),
 			]);
+	if (unique.some((p) => p.reader !== actor.reader)) {
+		const { dispatchTeamAlert } = await import("./team-alerts");
+		await dispatchTeamAlert(x.organization_id, "note.mention", {
+			title: `${actor.name} mentioned ${unique.map((p) => p.name).join(", ")}`,
+			body: v.text.slice(0, 800),
+			path: `/received/${x.id}`,
+			fields: [
+				{ label: "Conversation", value: x.subject || "(no subject)" },
+				{ label: "Contact", value: x.contact },
+			],
+			severity: "info",
+		});
+	}
 	return noteView(row as Note);
 }
 
@@ -820,7 +835,10 @@ export async function savedReplyText(
 	if (r.inbox_id && r.inbox_id !== x.inbox_id) throw notFound("Saved reply");
 	const inbox = await inboxOf(x.inbox_id);
 	const text = fillVariables(r.text, {
-		contact: x.channel === "chat" ? (x.visitor_name ?? x.visitor_email ?? "") : x.contact,
+		contact:
+			x.channel === "chat" || x.channel === "whatsapp" || x.channel === "telegram"
+				? (x.visitor_name ?? x.visitor_email ?? "")
+				: x.contact,
 		agent: actor.name,
 		inbox: inbox?.name ?? null,
 		subject: x.subject,
@@ -1765,6 +1783,16 @@ export async function checkSla(now = Date.now()) {
 					? `Nobody has replied to ${x.contact} and the reply was due ${x.sla_first_due_at}.`
 					: `It should have been resolved by ${x.sla_resolve_due_at}.`,
 			]);
+			const { dispatchTeamAlert } = await import("./team-alerts");
+			await dispatchTeamAlert(x.organization_id, "sla.breached", {
+				title: `SLA overdue (${w}): ${x.subject || "(no subject)"}`,
+				body:
+					w === "reply"
+						? `Reply to ${x.contact} was due ${x.sla_first_due_at}.`
+						: `Resolution for ${x.contact} was due ${x.sla_resolve_due_at}.`,
+				path: `/received/${x.id}`,
+				severity: "danger",
+			});
 		}
 	}
 	// Warnings: due within the inbox's warn_minutes, not warned yet.
@@ -1800,6 +1828,13 @@ export async function checkSla(now = Date.now()) {
 		await notifySla(x, `Due soon: ${x.subject || "(no subject)"}`, [
 			`A reply to ${x.contact} is due ${x.sla_first_due_at}.`,
 		]);
+		const { dispatchTeamAlert } = await import("./team-alerts");
+		await dispatchTeamAlert(x.organization_id, "sla.warning", {
+			title: `SLA due soon: ${x.subject || "(no subject)"}`,
+			body: `Reply to ${x.contact} is due ${x.sla_first_due_at}.`,
+			path: `/received/${x.id}`,
+			severity: "warning",
+		});
 	}
 	return { breached: late.length, warned: soon.length };
 }
@@ -1981,7 +2016,7 @@ export async function recordCsat(
 
 /** /rate/<conversation>/<signature>/<1-5>: a GET shows the page, a POST records the rating (and a comment). */
 export async function handleRate(request: Request, now = Date.now()) {
-	const m = /^\/rate\/([0-9a-f-]{36})\/([A-Za-z0-9_-]{10,40})\/([1-5])$/.exec(
+	const m = /^\/rate\/([A-Za-z0-9_-]{1,64})\/([A-Za-z0-9_-]{10,40})\/([1-5])$/.exec(
 		new URL(request.url).pathname,
 	);
 	const { dressOf, dressPage } = await import("./newsletters");

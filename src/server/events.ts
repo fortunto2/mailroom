@@ -4,6 +4,7 @@ import { bareAddress } from "./aws/mime";
 import { type SnsMessage, trustedSnsUrl, verifySns } from "./aws/sns";
 import { bump } from "./counters";
 import { batch, db, raw, schema } from "./db";
+import { retrying } from "./db/retry";
 import type { EmailStatus } from "./db/schema";
 import { markDelivered } from "./mailbox-checks";
 import { brandsOfOrganization, ownAccountByTopic } from "./org-aws";
@@ -172,23 +173,26 @@ async function emailOf(e: SesEvent, now: number, brands?: string[]) {
 		.get();
 	if (!owner || (brands && !brands.includes(owner.organization_id))) return null;
 	const h = e.mail?.commonHeaders ?? {};
-	await db
-		.insert(em)
-		.values({
-			id: crypto.randomUUID(),
-			organization_id: owner.organization_id,
-			message_id: messageId,
-			from: h.from?.[0] ?? e.mail?.source ?? "",
-			to: h.to ?? e.mail?.destination ?? [],
-			recipient: recipientOf(h.to ?? e.mail?.destination ?? []),
-			cc: h.cc?.length ? h.cc : null,
-			subject: h.subject ?? "",
-			status: "sent",
-			source: "smtp",
-			created_at: e.mail?.timestamp ?? iso(now),
-			sent_at: e.mail?.timestamp ?? iso(now),
-		})
-		.onConflictDoNothing();
+	const id = crypto.randomUUID();
+	await retrying(() =>
+		db
+			.insert(em)
+			.values({
+				id,
+				organization_id: owner.organization_id,
+				message_id: messageId,
+				from: h.from?.[0] ?? e.mail?.source ?? "",
+				to: h.to ?? e.mail?.destination ?? [],
+				recipient: recipientOf(h.to ?? e.mail?.destination ?? []),
+				cc: h.cc?.length ? h.cc : null,
+				subject: h.subject ?? "",
+				status: "sent",
+				source: "smtp",
+				created_at: e.mail?.timestamp ?? iso(now),
+				sent_at: e.mail?.timestamp ?? iso(now),
+			})
+			.onConflictDoNothing(),
+	);
 	return (await db.select().from(em).where(eq(em.message_id, messageId)).get()) ?? null;
 }
 
@@ -209,23 +213,27 @@ function providerCounter(
 	return null;
 }
 
-/** One more in the provider's counter for the day; opens only the first time per email. */
+/**
+ * One more in the provider's counter for the day; deliveries and opens only the first time per
+ * email (an email with CC/BCC or multiple recipients gets one Send event and several Delivery
+ * events from SES).
+ */
 const bumpProvider = (
 	organizationId: string,
 	day: string,
 	provider: string,
 	counter: ProviderCounter,
-	firstOpenOf: string | null,
+	onlyIfNull?: { emailId: string; column: "delivered_at" | "opened_at" },
 ) =>
-	firstOpenOf
+	onlyIfNull
 		? raw(
 				`INSERT INTO provider_stats (organization_id, day, provider, ${counter})
-				SELECT ?1, ?2, ?3, 1 WHERE (SELECT opened_at FROM emails WHERE id = ?4) IS NULL
+				SELECT ?1, ?2, ?3, 1 WHERE (SELECT ${onlyIfNull.column} FROM emails WHERE id = ?4) IS NULL
 				ON CONFLICT (organization_id, day, provider) DO UPDATE SET ${counter} = ${counter} + 1`,
 				organizationId,
 				day,
 				provider,
-				firstOpenOf,
+				onlyIfNull.emailId,
 			)
 		: raw(
 				`INSERT INTO provider_stats (organization_id, day, provider, ${counter}) VALUES (?1, ?2, ?3, 1)
@@ -236,6 +244,13 @@ const bumpProvider = (
 			);
 
 export type ApplyResult = "applied" | "duplicate" | "ignored";
+
+function isDuplicateEvent(error: unknown): boolean {
+	for (let e = error, depth = 0; e && depth < 5; e = (e as { cause?: unknown }).cause, depth++)
+		if (e instanceof Error && /UNIQUE constraint failed: email_events\.id/i.test(e.message))
+			return true;
+	return false;
+}
 
 /**
  * One SES event, applied once. `brands`: the only brands it may be about (an event from an
@@ -262,20 +277,6 @@ export async function applySesEvent(
 	if (o.brands && !o.brands.includes(email.organization_id)) return "ignored";
 	const at = eventTime(e);
 	const data = eventData(e);
-	const inserted = await db
-		.insert(schema.emailEvents)
-		.values({
-			id: eventId,
-			email_id: email.id,
-			organization_id: email.organization_id,
-			type,
-			at,
-			recipient: firstRecipient(e)?.toLowerCase() ?? null,
-			data,
-		})
-		.onConflictDoNothing()
-		.returning({ id: schema.emailEvents.id });
-	if (!inserted.length) return "duplicate";
 
 	const em = schema.emails;
 	const org = email.organization_id;
@@ -293,17 +294,36 @@ export async function applySesEvent(
 	if (e.mail?.messageId) set.message_id = sql`COALESCE(${em.message_id}, ${e.mail.messageId})`;
 	// SES's mailbox simulator answers with made-up bounces and complaints: those tests stay out of
 	// the counters, so the sending-limit alerts show what real recipients did.
-	const simulated = JSON.stringify(email.to ?? "").toLowerCase().includes("@simulator.amazonses.com");
+	const simulated = JSON.stringify(email.to ?? "")
+		.toLowerCase()
+		.includes("@simulator.amazonses.com");
 	const count: typeof bump = (...a) => (simulated ? [] : bump(...a));
-	const queries: Parameters<typeof batch>[0] = [];
+	// The event row goes first in the batch: a duplicate id rolls back the whole transaction, so
+	// counters and email state stay atomic and a transient D1 error can safely retry.
+	const queries: Parameters<typeof batch>[0] = [
+		db.insert(schema.emailEvents).values({
+			id: eventId,
+			email_id: email.id,
+			organization_id: org,
+			type,
+			at,
+			recipient: firstRecipient(e)?.toLowerCase() ?? null,
+			data,
+		}),
+	];
 	switch (kind) {
 		case "Send":
 			set.sent_at = sql`COALESCE(${em.sent_at}, ${at})`;
 			queries.push(...count(org, day, from, "sent"));
 			break;
 		case "Delivery":
+			queries.push(
+				...count(org, day, from, "delivered", {
+					emailId: email.id,
+					column: "delivered_at",
+				}),
+			);
 			set.delivered_at = sql`COALESCE(${em.delivered_at}, ${at})`;
-			queries.push(...count(org, day, from, "delivered"));
 			// The shared mailbox-check cache is everyone's: only the deployment's own SES account
 			// writes to it (an organization's own account's topic is theirs to send to), and only
 			// for addresses this email went to.
@@ -406,13 +426,22 @@ export async function applySesEvent(
 	if (counter) {
 		const to =
 			firstRecipient(e) ?? e.mail?.destination?.[0] ?? (email.to as string[])[0] ?? null;
-		queries.push(
-			bumpProvider(org, day, providerOf(to), counter, counter === "opened" ? email.id : null),
-		);
+		const once =
+			counter === "delivered"
+				? { emailId: email.id, column: "delivered_at" as const }
+				: counter === "opened"
+					? { emailId: email.id, column: "opened_at" as const }
+					: undefined;
+		queries.push(bumpProvider(org, day, providerOf(to), counter, once));
 	}
 	// The counters go first: the first-open/click checks read the email before it changes.
 	queries.push(db.update(em).set(set).where(eq(em.id, email.id)));
-	await batch(queries);
+	try {
+		await retrying(() => batch(queries));
+	} catch (error) {
+		if (isDuplicateEvent(error)) return "duplicate";
+		throw error;
+	}
 	await emitEvent(org, type, email.id, data, now, email);
 	// Automations that start when a broadcast is opened (the first time) or a link clicked.
 	if (email.broadcast_id && ((kind === "Open" && !email.opened_at) || kind === "Click")) {
@@ -464,15 +493,19 @@ export async function handleSns(
 		const res = await fetcher(url, { signal: AbortSignal.timeout(10_000) });
 		if (!res.ok) return "retry";
 		if (moving)
-			await db
-				.update(schema.orgAwsMoves)
-				.set({ subscription_confirmed_at: iso(now) })
-				.where(eq(schema.orgAwsMoves.organization_id, moving.organization_id));
+			await retrying(() =>
+				db
+					.update(schema.orgAwsMoves)
+					.set({ subscription_confirmed_at: iso(now) })
+					.where(eq(schema.orgAwsMoves.organization_id, moving.organization_id)),
+			);
 		else if (own)
-			await db
-				.update(schema.orgAws)
-				.set({ subscription_confirmed_at: iso(now) })
-				.where(eq(schema.orgAws.organization_id, own.organization_id));
+			await retrying(() =>
+				db
+					.update(schema.orgAws)
+					.set({ subscription_confirmed_at: iso(now) })
+					.where(eq(schema.orgAws.organization_id, own.organization_id)),
+			);
 		else await setSetting("sns_subscription_confirmed_at", iso(now));
 		return "confirmed";
 	}
@@ -490,10 +523,12 @@ export async function handleSns(
 			return receiveSes(event as never, now, { own });
 		}
 		if (!own.last_event_at || Date.parse(own.last_event_at) < now - 10 * 60_000)
-			await db
-				.update(schema.orgAws)
-				.set({ last_event_at: iso(now) })
-				.where(eq(schema.orgAws.organization_id, own.organization_id));
+			await retrying(() =>
+				db
+					.update(schema.orgAws)
+					.set({ last_event_at: iso(now) })
+					.where(eq(schema.orgAws.organization_id, own.organization_id)),
+			);
 		return applySesEvent(event, `sns:${m.MessageId}`, now, {
 			brands: await brandsOfOrganization(own.organization_id),
 		});
