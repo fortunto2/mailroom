@@ -32,3 +32,14 @@ When a PR merges, the next upstream merge makes that row's diff disappear: delet
 typecheck and the tests, and prints a verdict (nothing new, CONFLICTS, GREEN or RED). It never
 pushes or deploys; a green merge stays on a local branch `sync/upstream-<date>`. An Orca automation
 runs it every Monday and reports. `--check` exits 0 only when upstream has something new.
+
+## Upstream candidates (found in use, not sent yet)
+
+- **A receive-only domain breaks inbox replies.** A reply leaves from the address the mail came to
+  (`replyDefaults` in `src/server/conversations.ts`); with `sending` off on that domain every reply is
+  `403 invalid_from_address`, while receiving looks fine. Mailroom could warn on the domain page, or
+  turn sending on with receiving. Hit on two brands, 2026-12-05.
+- **A conversation's contact is `From`, even when the mail is the brand's own relay** (a website form
+  sending as `forms@news.<brand>` with `Reply-To: <person>`). Replies still reach the person through
+  Reply-To; the contact list shows the form. Reading Reply-To when `From` is one of the brand's own
+  sending addresses would fix it.
