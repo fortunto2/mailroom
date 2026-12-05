@@ -9,6 +9,7 @@ dist
 # The live demo: its database and build are made in CI (demo/build-db.mjs, vite build)
 demo/public/demo.db*
 site/demo/
+# Fork: our local deploy script and its config (FORK.md)
 .mailroom-config.json
 .wrangler.jsonc.orig
 deploy.sh

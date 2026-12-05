@@ -197,7 +197,12 @@ export async function rulesFor(m: Incoming) {
 		);
 		if (!to) continue;
 		// The person a rule forwards to, answering the copy (reply-all keeps this address): not sent back to them.
-		if (rule.action === "forward" && (rule.forward_to ?? []).some((a) => a.toLowerCase() === bareAddress(m.from).toLowerCase()))
+		if (
+			rule.action === "forward" &&
+			(rule.forward_to ?? []).some(
+				(a) => a.toLowerCase() === bareAddress(m.from).toLowerCase(),
+			)
+		)
 			continue;
 		out.push({ rule, to });
 		if (!rule.continue) break;

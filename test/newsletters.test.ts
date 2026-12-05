@@ -462,7 +462,13 @@ describe("polls", () => {
 		// A contact with a reward gets it on the page for the FIRST answer only, in its language.
 		await db
 			.update(schema.contacts)
-			.set({ properties: { lang: "ru", reward_code: "ABC123", reward_url: "https://example.com/redeem?code={code}" } })
+			.set({
+				properties: {
+					lang: "ru",
+					reward_code: "ABC123",
+					reward_url: "https://example.com/redeem?code={code}",
+				},
+			})
 			.where(eq(schema.contacts.id, ana.id));
 		const yes = await (await handlePoll(new Request(`${base}/p1/0`))).text();
 		expect(yes).toContain("ABC123");
@@ -471,16 +477,30 @@ describe("polls", () => {
 		const no = await (await handlePoll(new Request(`${base}/p1/1`))).text();
 		expect(no).not.toContain("ABC123");
 		// Without the two properties the page is the plain one.
-		const plain = await (await handlePoll(new Request(`${await pollBase(x.id, luis.id)}/p1/0`))).text();
+		const plain = await (
+			await handlePoll(new Request(`${await pollBase(x.id, luis.id)}/p1/0`))
+		).text();
 		expect(plain).not.toContain("🎁");
 
 		// Imported contacts keep ids of their own shape (ct_<hash>, not a UUID): their links work too.
-		const row = await db.select().from(schema.contacts).where(eq(schema.contacts.id, luis.id)).get();
-		const imported = { ...row, id: "ct_6c170714ca421eee3f48bcfd485d", email: "imported@example.com" };
+		const row = await db
+			.select()
+			.from(schema.contacts)
+			.where(eq(schema.contacts.id, luis.id))
+			.get();
+		const imported = {
+			...row,
+			id: "ct_6c170714ca421eee3f48bcfd485d",
+			email: "imported@example.com",
+		};
 		await db.insert(schema.contacts).values(imported as never);
 		const theirs = await handlePoll(new Request(`${await pollBase(x.id, imported.id)}/p1/0`));
 		expect(theirs.status).toBe(200);
-		const after = await db.select().from(schema.contacts).where(eq(schema.contacts.id, imported.id)).get();
+		const after = await db
+			.select()
+			.from(schema.contacts)
+			.where(eq(schema.contacts.id, imported.id))
+			.get();
 		expect(after?.properties?.poll_p1).toBe("0");
 	});
 
