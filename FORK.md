@@ -19,6 +19,7 @@ and keeps its own diff as small as it can, so that merging upstream stays confli
 |---|---|---|
 | Polls: `poll_<id>` property after every answer, `reward_code` card on the first answer | `src/server/polls.ts`, `test/newsletters.test.ts` | fork-only (`Fork:`); upstream's `save_property` and action cards cover new polls |
 | Sign-up confirmations: one per address a day, 60 a form an hour through the API door | `src/server/signup-forms.ts`, `src/server/api.ts`, `test/signup-forms.test.ts` | upstream PR [#10](https://github.com/RVP97/mailroom/pull/10), carried byte for byte |
+| Sign-up API door: a site may pass on the visitor's Turnstile token and IP (`turnstile`, `ip`) | `src/server/signup-forms.ts`, `src/server/api.ts`, `test/signup-forms.test.ts` | upstream PR [#11](https://github.com/RVP97/mailroom/pull/11) (on top of #10), carried byte for byte |
 | Local deploy script and its config ignored | `.gitignore` | fork-only (`Fork:`) |
 | This file and the weekly sync check | `FORK.md`, `scripts/fork-sync.sh` | fork-only |
 
