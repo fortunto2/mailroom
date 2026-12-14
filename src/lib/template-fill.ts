@@ -22,6 +22,46 @@ export function fill(source: string, values: Record<string, string | number | nu
 	});
 }
 
+/**
+ * Fills only the placeholders `values` names, leaving every other one whole, inline fallback and
+ * all: a template copied into a broadcast keeps {{{contact.x|fallback}}} and {{{FIRST_NAME|there}}}
+ * for each contact as it goes, instead of their fallbacks baked in.
+ */
+export function fillOnly(
+	source: string,
+	values: Record<string, string | number | null | undefined>,
+) {
+	return source.replace(PLACEHOLDER, (whole, key: string, inline?: string) => {
+		if (!(key in values)) return whole;
+		const v = values[key];
+		if (v !== undefined && v !== null && v !== "") return String(v);
+		return inline !== undefined ? inline.trim() : "";
+	});
+}
+
+/**
+ * Contact properties written without `contact.` ({{{city}}} where the contact's is
+ * {{{contact.city}}}): as written they're template variables, filled once per send, so every
+ * contact would get the same value or the fallback.
+ */
+export function contactKeyMixups(
+	sources: (string | null | undefined)[],
+	propertyKeys: Iterable<string>,
+) {
+	const properties = new Set(propertyKeys);
+	return usedKeys(...sources).filter((k) => properties.has(k));
+}
+
+/** Rewrites {{{key|fallback}}} to {{{contact.key|fallback}}} for these keys. */
+export function toContactKeys(source: string, keys: string[]) {
+	const wanted = new Set(keys);
+	return source.replace(PLACEHOLDER, (whole, key: string, inline?: string) =>
+		wanted.has(key)
+			? `{{{contact.${key}${inline === undefined ? "" : `|${inline.trim()}`}}}}`
+			: whole,
+	);
+}
+
 /** The keys a piece of content uses. */
 export function usedKeys(...sources: (string | null | undefined)[]) {
 	const keys = new Set<string>();
