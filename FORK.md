@@ -13,13 +13,10 @@ and keeps its own diff as small as it can, so that merging upstream stays confli
 - Anything bigger lives in its own service next to Mailroom and talks to it through the public API
   (the forms service is one).
 
-## What the fork carries (2026-12-05)
+## What the fork carries (2026-12-14)
 
 | Change | Files | Status |
 |---|---|---|
-| Server-side sign-ups with a brand key: `POST /api/signup-forms/:id/signups` | `src/server/api.ts`, `src/server/signup-forms.ts`, `README.md`, `test/signup-forms.test.ts` | upstream PR [#4](https://github.com/RVP97/mailroom/pull/4) (the PR also adds a row to the API docs page) |
-| SES mailbox-simulator recipients kept out of the counters | `src/server/events.ts`, `test/events.test.ts` | upstream PR [#5](https://github.com/RVP97/mailroom/pull/5) |
-| Forwarded copy: Reply-To also names the receiving address; a rule doesn't forward back to its own target | `src/server/inbound-rules.ts`, `test/inbound.test.ts` | upstream PR [#6](https://github.com/RVP97/mailroom/pull/6) |
 | Polls: `poll_<id>` property after every answer, `reward_code` card on the first answer | `src/server/polls.ts`, `test/newsletters.test.ts` | fork-only (`Fork:`); upstream's `save_property` and action cards cover new polls |
 | Local deploy script and its config ignored | `.gitignore` | fork-only (`Fork:`) |
 | This file and the weekly sync check | `FORK.md`, `scripts/fork-sync.sh` | fork-only |
