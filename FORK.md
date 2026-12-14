@@ -23,6 +23,12 @@ and keeps its own diff as small as it can, so that merging upstream stays confli
 
 When a PR merges, the next upstream merge makes that row's diff disappear: delete the row.
 
+## Deploy
+
+The fork has no Workers Builds and no GitHub Actions runs, so a push to `main` deploys nothing
+(CLAUDE.md describes upstream's setup). Prod is deployed by hand with `./deploy.sh` (gitignored),
+which reads `.mailroom-config.json`. Found 2026-12-14, when a pushed merge stayed undeployed.
+
 ## Weekly sync
 
 `scripts/fork-sync.sh` test-merges `upstream/main` into `origin/main` in a throwaway worktree, runs
