@@ -83,6 +83,7 @@ export async function runCron(scheduledTime: number) {
 	if (minute === 7)
 		jobs.push(
 			checkAlerts(scheduledTime),
+			import("./volume-alerts").then((m) => m.checkVolumeAlerts(scheduledTime)),
 			refreshDisposableIfDue(scheduledTime),
 			checkUnknownRecipients(scheduledTime),
 			checkSlowDelivery(scheduledTime),
