@@ -544,8 +544,18 @@ async function signUp(request: Request, f: SignupForm, now: number, trusted = fa
 	const brand = await brandName(f.organization_id);
 	const { createEmails, parseSend } = await import("./send");
 	const { kickDispatcher } = await import("./dispatcher");
-	const html = `<!doctype html><html><body style="margin:0;padding:32px 16px;background:#f6f6f4;font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;color:#1c1c1a"><table role="presentation" width="100%" style="max-width:480px;margin:0 auto;background:#fff;border:1px solid #e7e6e1;border-radius:12px"><tr><td style="padding:32px"><p style="margin:0 0 20px;font-size:15px;font-weight:600">${esc(brand)}</p><h1 style="margin:0 0 12px;font-size:20px;font-weight:600">Confirm your subscription</h1><p style="margin:0 0 12px;font-size:14px;line-height:1.55;color:#4a4a46">Someone, hopefully you, asked to subscribe ${esc(email)} to ${esc(f.title)}.</p><p style="margin:24px 0"><a href="${esc(link)}" style="display:inline-block;background:#1c1c1a;color:#fff;text-decoration:none;font-size:14px;font-weight:500;padding:10px 18px;border-radius:8px">Yes, subscribe me</a></p><p style="margin:0;font-size:13px;color:#77776f">If it wasn't you, ignore this email: you won't be subscribed.</p></td></tr></table></body></html>`;
-	const text = `Confirm your subscription\n\nSomeone, hopefully you, asked to subscribe ${email} to ${f.title}.\n\nYes, subscribe me: ${link}\n\nIf it wasn't you, ignore this email: you won't be subscribed.`;
+	const language = parseDesign(f.design).confirmation_language;
+	const russian = language === "ru";
+	const heading = russian ? "Подтвердите подписку" : "Confirm your subscription";
+	const requestText = russian
+		? `Вы получили это письмо, потому что для адреса ${email} запросили подписку на «${f.title}».`
+		: `Someone, hopefully you, asked to subscribe ${email} to ${f.title}.`;
+	const button = russian ? "Подтвердить подписку" : "Yes, subscribe me";
+	const ignore = russian
+		? "Если вы не оформляли подписку, просто проигнорируйте письмо. Мы не подпишем вас без подтверждения."
+		: "If it wasn't you, ignore this email: you won't be subscribed.";
+	const html = `<!doctype html><html lang="${language}"><body style="margin:0;padding:32px 16px;background:#f6f6f4;font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;color:#1c1c1a"><table role="presentation" width="100%" style="max-width:480px;margin:0 auto;background:#fff;border:1px solid #e7e6e1;border-radius:12px"><tr><td style="padding:32px"><p style="margin:0 0 20px;font-size:15px;font-weight:600">${esc(brand)}</p><h1 style="margin:0 0 12px;font-size:20px;font-weight:600">${heading}</h1><p style="margin:0 0 12px;font-size:14px;line-height:1.55;color:#4a4a46">${esc(requestText)}</p><p style="margin:24px 0"><a href="${esc(link)}" style="display:inline-block;background:#1c1c1a;color:#fff;text-decoration:none;font-size:14px;font-weight:500;padding:10px 18px;border-radius:8px">${button}</a></p><p style="margin:0;font-size:13px;color:#77776f">${ignore}</p></td></tr></table></body></html>`;
+	const text = `${heading}\n\n${requestText}\n\n${button}: ${link}\n\n${ignore}`;
 	try {
 		const [r] = await createEmails(
 			f.organization_id,
@@ -555,7 +565,7 @@ async function signUp(request: Request, f: SignupForm, now: number, trusted = fa
 						? `"${brand.replace(/["\\]/g, "")}" <${bareAddress(f.from)}>`
 						: f.from,
 					to: email,
-					subject: `Confirm your subscription to ${f.title}`,
+					subject: `${heading} ${russian ? "на" : "to"} ${f.title}`,
 					html,
 					text,
 					tags: [

@@ -49,6 +49,7 @@ export type FormDesign = {
 	proof: string;
 	success_title: string;
 	success: string;
+	confirmation_language: "en" | "ru";
 	/** The split template's picture (https). */
 	image_url: string;
 
@@ -103,6 +104,7 @@ export const DEFAULT_DESIGN: FormDesign = {
 	fine_print: "Unsubscribe anytime with one click.",
 	proof: "",
 	success_title: "Almost there",
+	confirmation_language: "en",
 	success: "Check your inbox and click the link to confirm your subscription.",
 	image_url: "",
 	accent: "#18181b",
@@ -242,6 +244,11 @@ export function parseDesign(raw: unknown): FormDesign {
 		fine_print: str(r.fine_print, d.fine_print, 200),
 		proof: str(r.proof, d.proof, 80),
 		success_title: str(r.success_title, d.success_title, 80),
+		confirmation_language: one(
+			r.confirmation_language,
+			["en", "ru"] as const,
+			d.confirmation_language,
+		),
 		success: str(r.success, d.success, 300) || d.success,
 		image_url: httpsImage(image),
 		accent: color(r.accent, d.accent),
