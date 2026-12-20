@@ -1,0 +1,98 @@
+# The structure sensor's data (scripts/entropy.py, solo-factory's, kept as the same bytes). First match wins.
+# `who` reads it, `whose` it is: engine (the app upstream ships), tool, docs, example (demo data), foreign
+# (another party's: fonts, skills), data. This repository is a fork of RVP97/mailroom (FORK.md): the sensor's
+# files are fork-only, the rest of the tree is upstream's layout, named here, never moved here.
+extends = "entropy-base.toml"   # the shared base (solo-factory templates/entropy-base.toml); only this repository's own rules below
+
+place = [
+  { glob = ".dev.vars.example", who = "a person setting up local secrets (docs/local-development.md)", whose = "tool" },
+  { glob = "CHANGELOG.md", who = "people, the Mailroom update workflow", whose = "docs" },
+  { glob = "CONTRIBUTING.md", who = "contributors", whose = "docs" },
+  { glob = "FORK.md", who = "every session in the fork: what the fork carries over upstream", whose = "docs" },
+  { glob = "SECURITY.md", who = "security reporters", whose = "docs" },
+  { glob = "biome.json", who = "Biome (bun run lint)", whose = "tool" },
+  { glob = "bun.lock", who = "bun", whose = "tool" },
+  { glob = "components.json", who = "shadcn (src/components/ui)", whose = "tool" },
+  { glob = "drizzle.config.ts", who = "drizzle-kit", whose = "tool" },
+  { glob = "package.json", who = "bun, Workers Builds", whose = "tool" },
+  { glob = "tsconfig.json", who = "tsc (bun run typecheck)", whose = "tool" },
+  { glob = "vite.config.ts", who = "vite (the app build)", whose = "tool" },
+  { glob = "vitest.config.ts", who = "vitest in the Workers pool", whose = "tool" },
+  { glob = "worker-configuration.d.ts", who = "tsc: generated Worker bindings (wrangler types)", whose = "tool" },
+  { glob = "wrangler.jsonc", who = "wrangler, Workers Builds", whose = "tool" },
+  { glob = ".githooks/pre-commit", who = "git, through core.hooksPath (fork-only: the structure sensor)", whose = "tool" },
+
+  { glob = ".claude/launch.json", who = "Claude Code: run the app (port 3000)", whose = "tool" },
+  { glob = ".claude/settings.json", who = "Claude Code: the pre-push gate hook (scripts/check-before-push.mjs)", whose = "tool" },
+  { glob = ".claude/skills/**", who = "Claude Code in this repository (animation and UI design skills)", whose = "foreign" },
+  { glob = ".github/ISSUE_TEMPLATE/*", who = "GitHub issues", whose = "tool" },
+  { glob = ".github/workflows/*.yml", who = "GitHub Actions: CI, the upstream update, the website", whose = "tool" },
+
+  { glob = "src/**", who = "the app: TanStack Start routes, server, MCP server (CLAUDE.md)", whose = "engine" },
+  { glob = "drizzle/*.sql", who = "wrangler d1 migrations (bun run deploy)", whose = "engine" },
+  { glob = "drizzle/meta/*.json", who = "drizzle-kit: migration snapshots", whose = "tool" },
+  { glob = "test/fixtures/*", who = "the tests (fake SNS signing cert and key)", whose = "engine" },
+  { glob = "test/**", who = "vitest (bun run test)", whose = "engine" },
+  { glob = "cli/*.mjs", who = "the mailroom CLI (package.json bin)", whose = "engine" },
+  { glob = "sdk/*", who = "the TypeScript SDK and its README", whose = "engine" },
+  { glob = "scripts/*", who = "bun scripts, the deploy and the pre-push gate (package.json, CLAUDE.md)", whose = "tool" },
+  { glob = "public/templates/*.jpg", who = "email templates (src/lib/email-templates.ts, by name)", whose = "engine", named_as = "/templates/" },
+  { glob = "public/*", who = "the app's static files", whose = "engine" },
+  { glob = "demo/**", who = "the live demo build (the Website workflow): seed data, shims, its own vite config", whose = "example" },
+  { glob = "domain-connect/*", who = "Domain Connect providers: the sending-domain template and its README", whose = "engine" },
+  { glob = "docs/*.md", who = "people and agents (CLAUDE.md names them)", whose = "docs" },
+  { glob = "docs/screenshots/*.png", who = "README.md", whose = "docs" },
+  { glob = "site/fonts/*", who = "the website (site/index.html)", whose = "foreign" },
+  { glob = "site/**", who = "the website, GitHub Pages (README.md)", whose = "docs" },
+]
+folder = []
+listed = []
+crowded = [{ dir = "drizzle", allowed = 70 }, { dir = "drizzle/meta", allowed = 67 }, { dir = "src/components", allowed = 93 }, { dir = "src/components/ui", allowed = 31 }, { dir = "src/functions", allowed = 47 }, { dir = "src/lib", allowed = 64 }, { dir = "src/routes/_app", allowed = 59 }, { dir = "src/server", allowed = 130 }, { dir = "test", allowed = 90 }]
+owned = []
+
+[repo]
+maps = []
+theirs = ["test/fixtures/*.pem"]   # a fake signing pair the SNS tests verify against, not a key
+
+[repo.long]   # modules over the line limit today: debt that may not grow
+"src/components/account-security.tsx" = 1171
+"src/components/chat-thread.tsx" = 1091
+"src/components/email-builder.tsx" = 3173
+"src/components/inbox/conversation-pane.tsx" = 1643
+"src/components/inbox/unified-composer.tsx" = 1400
+"src/lib/email-doc.ts" = 1030
+"src/lib/email-templates.ts" = 1003
+"src/routeTree.gen.ts" = 1483
+"src/routes/_app/automations.$id.tsx" = 2426
+"src/routes/_app/broadcasts.$id.tsx" = 2236
+"src/routes/_app/contacts.forms.$id.tsx" = 1284
+"src/routes/_app/contacts.index.tsx" = 1189
+"src/routes/_app/docs.tsx" = 1029
+"src/routes/_app/domains.$id.tsx" = 1066
+"src/routes/_app/emails.$id.tsx" = 1270
+"src/routes/_app/emails.index.tsx" = 1061
+"src/routes/_app/index.tsx" = 1617
+"src/routes/_app/insights.$kind.$key.tsx" = 1093
+"src/routes/_app/newsletters.$id.tsx" = 1366
+"src/routes/_app/received.chat.$id.tsx" = 2150
+"src/routes/_app/received.inboxes.$id.tsx" = 1271
+"src/routes/_app/received.index.tsx" = 1436
+"src/routes/_app/received.reports.tsx" = 1269
+"src/routes/_app/received.workflow.$id.tsx" = 1989
+"src/routes/_app/suppressions.index.tsx" = 1057
+"src/routes/_app/templates.$id.tsx" = 1054
+"src/server/api.ts" = 2160
+"src/server/automations.ts" = 2131
+"src/server/broadcasts.ts" = 1018
+"src/server/chat-widget.js" = 3697
+"src/server/chat.ts" = 2735
+"src/server/conversations.ts" = 2480
+"src/server/db/schema.ts" = 2933
+"src/server/inbound.ts" = 1246
+"src/server/inbox-workflow.ts" = 2258
+"src/server/mcp/tools-settings.ts" = 1112
+"src/server/mcp/tools.ts" = 2218
+"src/server/newsletters.ts" = 1189
+"src/server/provision.ts" = 1021
+"test/chat.test.ts" = 1419
+"worker-configuration.d.ts" = 16304

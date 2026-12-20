@@ -22,6 +22,7 @@ and keeps its own diff as small as it can, so that merging upstream stays confli
 | Sign-up API door: a site may pass on the visitor's Turnstile token and IP (`turnstile`, `ip`) | `src/server/signup-forms.ts`, `src/server/api.ts`, `test/signup-forms.test.ts` | upstream PR [#11](https://github.com/RVP97/mailroom/pull/11) (on top of #10), carried byte for byte |
 | Local deploy script and its config ignored | `.gitignore` | fork-only (`Fork:`) |
 | This file and the weekly sync check | `FORK.md`, `scripts/fork-sync.sh` | fork-only |
+| The structure sensor: a named place for every file (solo-factory's `entropy.py` and base, same bytes), run by the Stop gate and pre-commit | `scripts/entropy.py`, `scripts/entropy-base.toml`, `scripts/entropy.toml`, `.solo-verify`, `.githooks/pre-commit` | fork-only |
 
 When a PR merges, the next upstream merge makes that row's diff disappear: delete the row.
 
