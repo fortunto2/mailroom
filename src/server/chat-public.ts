@@ -361,33 +361,61 @@ export async function handleChat(request: Request, now = Date.now()): Promise<Re
 				);
 			}
 			case "GET updates": {
-				// Published web newsletter/broadcast updates for the widget's "News / Changelog" tab.
+				// Published web issues of the widget's configured changelog/newsletter only (opt-in:
+				// one-off marketing broadcasts never leak into the widget's News/Novedades tab).
 				const { and, desc, eq, inArray } = await import("drizzle-orm");
 				const { db, schema } = await import("./db");
 				const { webUrl } = await import("./newsletters");
-				const rows = await db
-					.select({
-						id: schema.broadcasts.id,
-						subject: schema.broadcasts.subject,
-						preview_text: schema.broadcasts.preview_text,
-						slug: schema.broadcasts.slug,
-						newsletter_id: schema.broadcasts.newsletter_id,
-						completed_at: schema.broadcasts.completed_at,
-						created_at: schema.broadcasts.created_at,
-					})
-					.from(schema.broadcasts)
-					.where(
-						and(
-							eq(schema.broadcasts.organization_id, w.inbox.organization_id),
-							eq(schema.broadcasts.status, "sent"),
-							eq(schema.broadcasts.web, true),
-						),
-					)
-					.orderBy(
-						desc(schema.broadcasts.completed_at),
-						desc(schema.broadcasts.created_at),
-					)
-					.limit(10);
+				const rawNl = (w.widget.design as { newsletter_id?: unknown }).newsletter_id;
+				const newsletterId = typeof rawNl === "string" && rawNl ? rawNl : null;
+				const [nl, rows] = newsletterId
+					? await Promise.all([
+							db
+								.select({
+									slug: schema.newsletters.slug,
+									public: schema.newsletters.public,
+								})
+								.from(schema.newsletters)
+								.where(
+									and(
+										eq(schema.newsletters.id, newsletterId),
+										eq(
+											schema.newsletters.organization_id,
+											w.inbox.organization_id,
+										),
+									),
+								)
+								.get(),
+							db
+								.select({
+									id: schema.broadcasts.id,
+									subject: schema.broadcasts.subject,
+									preview_text: schema.broadcasts.preview_text,
+									text: schema.broadcasts.text,
+									slug: schema.broadcasts.slug,
+									newsletter_id: schema.broadcasts.newsletter_id,
+									completed_at: schema.broadcasts.completed_at,
+									created_at: schema.broadcasts.created_at,
+								})
+								.from(schema.broadcasts)
+								.where(
+									and(
+										eq(
+											schema.broadcasts.organization_id,
+											w.inbox.organization_id,
+										),
+										eq(schema.broadcasts.newsletter_id, newsletterId),
+										eq(schema.broadcasts.status, "sent"),
+										eq(schema.broadcasts.web, true),
+									),
+								)
+								.orderBy(
+									desc(schema.broadcasts.completed_at),
+									desc(schema.broadcasts.created_at),
+								)
+								.limit(10),
+						])
+					: [null, []];
 				const ids = rows.map((r) => r.id);
 				const reacts = ids.length
 					? await db
@@ -412,8 +440,9 @@ export async function handleChat(request: Request, now = Date.now()): Promise<Re
 							id: r.id,
 							title: r.subject,
 							summary: r.preview_text,
+							body: r.text ?? null,
 							published_at: r.completed_at ?? r.created_at,
-							url: webUrl({ id: r.id, slug: r.slug, web: true }, null),
+							url: webUrl({ id: r.id, slug: r.slug, web: true }, nl ?? null),
 							reactions: reactMap.get(r.id) ?? {},
 						})),
 					},
@@ -625,8 +654,17 @@ async function need(key: string, request: Request): Promise<VisitorChat> {
 
 /** The widget's code with its settings in front, for one public key. */
 async function widgetScript(key: string, url: URL) {
-	const w = await widgetByKey(key);
 	const preview = url.searchParams.get("preview") === "1";
+	const cache =
+		!preview && import.meta.env.PROD
+			? (globalThis as { caches?: { default?: Cache } }).caches?.default
+			: undefined;
+	const cacheKey = cache ? new Request(url.toString()) : null;
+	if (cache && cacheKey) {
+		const hit = await cache.match(cacheKey).catch(() => undefined);
+		if (hit) return hit;
+	}
+	const w = await widgetByKey(key);
 	// The dashboard's preview works while the chat is still off.
 	if (!w || (!w.widget.enabled && !preview))
 		return new Response(
@@ -643,7 +681,7 @@ async function widgetScript(key: string, url: URL) {
 	const config = await publicConfig(w);
 	const settings = JSON.stringify({ ...config, preview }).replace(/</g, "\\u003c");
 	const body = `/* Mailroom chat · ${baseUrl()} */\n(function(){\n${widgetSource}\nmailroomChat(${settings});\n})();\n`;
-	return new Response(body, {
+	const res = new Response(body, {
 		headers: {
 			"content-type": "text/javascript; charset=utf-8",
 			"cache-control": preview ? "no-store" : "public, max-age=300",
@@ -651,6 +689,8 @@ async function widgetScript(key: string, url: URL) {
 			"x-content-type-options": "nosniff",
 		},
 	});
+	if (cache && cacheKey) await cache.put(cacheKey, res.clone()).catch(() => {});
+	return res;
 }
 
 /** What the widget needs to draw itself (nothing secret). */

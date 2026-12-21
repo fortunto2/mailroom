@@ -2,6 +2,7 @@ import { and, asc, desc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { refuseFile } from "../lib/file-safety";
 import { maskDigits, maskedSearch, maskHeaders } from "../lib/permissions";
+import { markdownToEmailHtml } from "../lib/reply-markdown";
 import { bareAddress } from "./aws/mime";
 import { db, schema } from "./db";
 import type { ReplyAttachment } from "./db/schema";
@@ -624,10 +625,12 @@ export async function getConversation(
 		now?: number;
 		/** An agent's `text` is each message's new part (without what it quotes) unless this. */
 		full?: boolean;
+		/** Reuse an already-loaded conversation row to skip a duplicate D1 lookup. */
+		prefetched?: Awaited<ReturnType<typeof conversationFor>>;
 	} = {},
 ) {
 	need(actor, "read");
-	const row = await conversationFor(actor, id);
+	const row = o.prefetched ?? (await conversationFor(actor, id));
 	const limit = Math.min(Math.max(o.limit ?? TIMELINE_PAGE, 1), 100);
 	const [allMessages, allReplies] = await Promise.all([
 		db
@@ -1597,7 +1600,10 @@ async function prepareFiles(
 				});
 			} else {
 				const bucket = files();
-				if (!bucket) throw validation("Attachments need the INBOUND R2 bucket");
+				if (!bucket)
+					throw validation(
+						"Attachments need R2. Turn on R2 in the Cloudflare dashboard, then deploy again: each deploy binds the INBOUND bucket once R2 is on.",
+					);
 				const id = crypto.randomUUID();
 				const key = `reply-files/${x.id}/${id}`;
 				const bytes = Uint8Array.from(atob(f.content), (ch) => ch.charCodeAt(0));
@@ -2101,6 +2107,7 @@ export async function sendReply(
 			text: `${text}${quoted}`,
 			html:
 				html ??
+				markdownToEmailHtml(text) ??
 				`<div style="font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;font-size:15px;line-height:1.5;white-space:pre-wrap">${escaped}</div>`,
 			...(sendAt ? { scheduled_at: iso(sendAt) } : {}),
 			...(parent

@@ -93,8 +93,8 @@ An organization that should be fully apart can optionally use its own SES accoun
   Mailroom warns and acts, under SES's own review (5% / 0.1%) and pause (10% / 0.5%) levels. Each
   brand's transactional and marketing domains are judged apart over 7 days; crossing a level emails
   the organization's owners and admins, and at the act level Mailroom can also pause those domains
-  (off by default: it only alerts until an admin picks "Alert and pause"). Each organization can
-  have its own action.
+  (by default it pauses marketing domains and only alerts for transactional ones; an admin can
+  change either). Each organization can have its own action.
 - **Rate limits** on the API: 100 requests per 10 seconds per API key, so a leaked key can't take
   the whole account's sending.
 - **Suppressions**: hard bounces and complaints are suppressed automatically; misspelled domains
@@ -302,8 +302,8 @@ An organization that should be fully apart can optionally use its own SES accoun
 ## Deploy
 
 You need a **Cloudflare account** (Workers Paid recommended, see
-[the free plan](#workers-paid-and-the-free-plan)) with **R2 enabled** (R2 › Overview, once per
-account), an **AWS account**, and a domain to send from. Plan on about 30 minutes, plus AWS's
+[the free plan](#workers-paid-and-the-free-plan)), an **AWS account**, and a domain to send from.
+**R2** (R2 › Overview, once per account) is only needed for receiving, uploads and the archive. Plan on about 30 minutes, plus AWS's
 review of SES production access (usually within a day; you can do everything else meanwhile).
 
 The order: create the AWS side first (its keys are asked for when you deploy), deploy to
@@ -314,12 +314,32 @@ Cloudflare, then sign in and finish in Mailroom's own pages.
 | | Who does it |
 | --- | --- |
 | Copy the repo to your GitHub/GitLab, build it, deploy it, redeploy on every push (Workers Builds) | The button |
-| Create the D1 database (and apply its migrations), the KV namespace `OAUTH_KV` and the R2 bucket `mailroom-inbound` | The button |
+| Create the D1 database (and apply its migrations) and the KV namespace `OAUTH_KV` | The button |
+| Create and bind the R2 bucket `mailroom-inbound`, if R2 is enabled on the account | Every deploy ([`scripts/r2-binding.mjs`](scripts/r2-binding.mjs)) |
 | The Durable Objects, the cron trigger and the rate limits | The button (they come with the Worker) |
 | Create the IAM user and its access key, and request SES production access | You, in AWS ([step 1](#1-amazon-ses)) |
 | The SNS topic for events, each organization's SES tenant and configuration set, domain identities, receipt rules | Mailroom, when you click **Set up events**, **Set up sending**, **Add domain** ([step 3](#3-first-sign-in)) |
 | The DNS records for each domain (DKIM, MAIL FROM, DMARC, MX for receiving) | You, at your DNS host. Mailroom lists them, checks them, and adds them in one click only where the host supports Domain Connect |
 | Leave the SES sandbox | AWS, after your request. Until then you can only send to addresses verified in SES |
+
+**Just sending.** If you only want the email API (a self-hosted Resend), skip everything else.
+The inbox, chat, newsletters, status pages and the rest need no setup: they stay empty until
+someone uses them. What you need:
+
+| Step | Keep or skip |
+| --- | --- |
+| [1. Amazon SES](#1-amazon-ses): production access, IAM user, access key | Keep. The policy only needs the `MailroomSes` and `MailroomEvents` statements; skip `MailroomInbound`, the `MailroomSmtp…` ones, `MailroomCosts` and step 5 |
+| [2. Cloudflare](#2-cloudflare) | Keep. R2 is optional (below) |
+| [3. First sign-in](#3-first-sign-in): **Set up events**, **Set up sending**, **Add domain**, **API keys** | Keep all four. **Set up events** is what turns *sent* into *delivered* or *bounced* and suppresses bad addresses, so SES doesn't pause your account over repeated bounces |
+| `SYSTEM_FROM` (step 3.6) | Optional. Without it, sign-in codes are in the Worker's logs; add a passkey once and you won't need them |
+| [Optional extras](#optional-extras), [Receiving](#receiving), `INBOUND_DOMAIN` | Skip |
+
+**Without R2.** The R2 bucket holds received emails, uploaded images and files, and the
+long-term archive. Without it those stay off, with a message where you'd turn them on, and
+sending works the same. Nothing to do: each deploy asks Cloudflare whether the account has R2,
+and binds the bucket only if it does (the build log says which). To turn those features on later,
+enable R2 (R2 › Overview) and deploy again. To decide yourself instead, set `r2_buckets` in
+`wrangler.jsonc` or [`MAILROOM_WRANGLER_CONFIG`](#2-cloudflare) (`[]` for none).
 
 ### 1. Amazon SES
 
@@ -422,8 +442,8 @@ domain identities and DKIM, receipt rules) is set up from Mailroom's pages in
 ### 2. Cloudflare
 
 **With the button** (the quickest): click **Deploy to Cloudflare** at the top. Cloudflare copies
-this repo into your GitHub or GitLab account, creates the D1 database, KV namespace and R2 bucket,
-and builds and deploys it with Workers Builds, so every push to your copy deploys again. In the
+this repo into your GitHub or GitLab account, creates the D1 database and KV namespace (and the R2
+bucket, if R2 is enabled), and builds and deploys it with Workers Builds, so every push to your copy deploys again. In the
 form:
 
 - **Worker name**: `mailroom` is fine; it decides the address,
@@ -446,7 +466,6 @@ bun install                           # or npm install
 bunx wrangler login
 bunx wrangler d1 create mailroom      # add its database_id to wrangler.jsonc's d1_databases
 bunx wrangler kv namespace create OAUTH_KV   # and its id to kv_namespaces
-bunx wrangler r2 bucket create mailroom-inbound
 ```
 
 Then in `wrangler.jsonc` set the vars (at least `BETTER_AUTH_URL`, `ADMIN_EMAILS`, `AWS_REGION`
@@ -837,7 +856,7 @@ spam is kept and marked. S3 is only a drop box (a lifecycle rule empties it afte
 storage is R2's. SES charges $0.10 per 1,000 emails received plus $0.09 per 1,000 chunks of
 256 KB: about $2 a month for 10,000 emails.
 
-1. Update the IAM user's policy (`scripts/update-iam.sh`) and deploy with the `INBOUND` R2 binding.
+1. Update the IAM user's policy (`scripts/update-iam.sh`) and make sure R2 is enabled on the account (the deploy then binds `INBOUND`; the build log says so).
 2. **AWS account › Set up receiving** (after **Set up events**): creates the bucket
    `mailroom-inbound-<account>-<region>`, lets SES publish to the SNS topic, and adds Mailroom's
    receipt rules to the account's active rule set (or makes `mailroom` the active one when there's
