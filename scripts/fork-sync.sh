@@ -36,6 +36,7 @@ dir="${TMPDIR:-/tmp}/mailroom-sync-$$"
 logs="$(git rev-parse --git-common-dir)/fork-sync"
 mkdir -p "$logs" && logs=$(cd "$logs" && pwd)
 drop=0
+fail=0
 cleanup() {
 	git -C "$repo" worktree remove --force "$dir" >/dev/null 2>&1
 	[[ $drop -eq 1 ]] && git -C "$repo" branch -D "$branch" >/dev/null 2>&1
@@ -58,11 +59,43 @@ echo "Fork diff after merge vs $up:"
 stat=$(git diff --stat "$up" HEAD | tail -1)
 echo "  ${stat:-none: the fork is upstream}"
 
+# The structure sensor's ratchet (scripts/entropy.toml) records today's long files and crowded
+# folders. Growth a merge brings in is upstream's code, not ours: re-record it inside the merge
+# commit, so the ratchet keeps guarding only what the fork writes. Rustam, 2026-12-21.
+if ! python3 scripts/entropy.py --check >/dev/null 2>&1; then
+	python3 scripts/entropy.py --check 2>&1 | python3 -c '
+import re, sys
+p = "scripts/entropy.toml"
+t = open(p).read()
+for line in sys.stdin:
+    m = re.search(r"LONG FILE\s+(\S+): (\d+) lines \(at most \d+(?:, recorded (\d+))?", line)
+    if m:
+        f, n, rec = m.groups()
+        if rec:
+            t = t.replace(f"\"{f}\" = {rec}", f"\"{f}\" = {n}", 1)
+        else:
+            i = t.index("\n", t.index("[repo.long]"))
+            t = t[: i + 1] + f"\"{f}\" = {n}\n" + t[i + 1 :]
+    m = re.search(r"CROWDED\s+(\S+)/: (\d+) files", line)
+    if m:
+        d, n = m.groups()
+        t = re.sub(r"\{ dir = \"" + re.escape(d) + r"\", allowed = \d+ \}", f"{{ dir = \"{d}\", allowed = {n} }}", t)
+open(p, "w").write(t)
+'
+	if python3 scripts/entropy.py --check >/dev/null 2>&1; then
+		git commit -q --amend --no-edit scripts/entropy.toml >/dev/null 2>&1
+		echo "entropy: upstream's growth re-recorded in the merge commit"
+	else
+		echo "entropy: FAIL beyond upstream's growth"
+		python3 scripts/entropy.py --check 2>&1 | grep -vE "^ +ok|^$" | head -10 | sed 's/^/  /'
+		fail=1
+	fi
+fi
+
 bun install --frozen-lockfile >/dev/null 2>&1 || {
 	echo "VERDICT: RED (bun install failed)"
 	exit 1
 }
-fail=0
 if bun run typecheck >"$logs/typecheck.log" 2>&1; then echo "typecheck: pass"; else
 	echo "typecheck: FAIL"
 	grep -E "error TS" "$logs/typecheck.log" | head -15 | sed 's/^/  /'

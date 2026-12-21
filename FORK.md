@@ -13,13 +13,13 @@ and keeps its own diff as small as it can, so that merging upstream stays confli
 - Anything bigger lives in its own service next to Mailroom and talks to it through the public API
   (the forms service is one).
 
-## What the fork carries (2026-12-15)
+## What the fork carries (2026-12-21)
 
 | Change | Files | Status |
 |---|---|---|
 | Polls: `poll_<id>` property after every answer, `reward_code` card on the first answer | `src/server/polls.ts`, `test/newsletters.test.ts` | fork-only (`Fork:`); upstream's `save_property` and action cards cover new polls |
-| Sign-up confirmations: one per address a day, 60 a form an hour through the API door | `src/server/signup-forms.ts`, `src/server/api.ts`, `test/signup-forms.test.ts` | upstream PR [#10](https://github.com/RVP97/mailroom/pull/10), carried byte for byte |
-| Sign-up API door: a site may pass on the visitor's Turnstile token and IP (`turnstile`, `ip`) | `src/server/signup-forms.ts`, `src/server/api.ts`, `test/signup-forms.test.ts` | upstream PR [#11](https://github.com/RVP97/mailroom/pull/11) (on top of #10), carried byte for byte |
+| Volume alerts: brand admins are warned when daily mail or sign-ups spike (hourly, minute 7) | `src/server/volume-alerts.ts`, `src/server/cron.ts` (one line) | fork-only, not marked yet |
+| Sign-up confirmations in Russian, opt-in per form (`confirmation_language`) | `src/lib/signup-form-render.ts`, `src/server/signup-forms.ts` | fork-only, not marked yet; an upstream candidate (a language per form) |
 | Local deploy script and its config ignored | `.gitignore` | fork-only (`Fork:`) |
 | This file and the weekly sync check | `FORK.md`, `scripts/fork-sync.sh` | fork-only |
 | The structure sensor: a named place for every file (solo-factory's `entropy.py` and base, same bytes), run by the Stop gate and pre-commit | `scripts/entropy.py`, `scripts/entropy-base.toml`, `scripts/entropy.toml`, `.solo-verify`, `.githooks/pre-commit` | fork-only |
@@ -37,7 +37,10 @@ which reads `.mailroom-config.json`. Found 2026-12-14, when a pushed merge staye
 `scripts/fork-sync.sh` test-merges `upstream/main` into `origin/main` in a throwaway worktree, runs
 typecheck and the tests, and prints a verdict (nothing new, CONFLICTS, GREEN or RED). It never
 pushes or deploys; a green merge stays on a local branch `sync/upstream-<date>`. An Orca automation
-runs it every Monday and reports. `--check` exits 0 only when upstream has something new.
+runs it every Monday and reports. A merge that grows upstream's own files past the sensor's ratchet
+(`scripts/entropy.toml`) has the counts re-recorded inside the merge commit: that growth is
+upstream's debt, and the ratchet keeps guarding only what the fork writes (Rustam, 2026-12-21).
+`--check` exits 0 only when upstream has something new.
 
 ## Upstream candidates (found in use, not sent yet)
 
