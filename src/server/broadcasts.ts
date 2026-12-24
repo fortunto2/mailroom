@@ -676,12 +676,11 @@ const stillAt = (x: Broadcast) =>
  * is still where it was read: a run that dies or loses the race leaves nothing behind.
  */
 async function queueChunk(x: Broadcast, now: number) {
-	// A live segment's members are worked out again as the broadcast starts going out.
+	// A live segment's members are worked out again as the broadcast starts going out. If that
+	// fails it waits for the next run: the members stored may no longer fit.
 	if (x.cursor === null && x.segment_id) {
 		const { freshSegment } = await import("./live-segments");
-		await freshSegment(x.organization_id, x.segment_id, 60_000, now).catch((e) =>
-			console.error("broadcasts: live segment not refreshed", e),
-		);
+		await freshSegment(x.organization_id, x.segment_id, 60_000, now);
 	}
 	const ab = x.ab_test;
 	const subjects = [x.subject, ...(ab?.subjects ?? [])];
