@@ -221,6 +221,47 @@ describe("API", () => {
 		expect(await list.json()).toMatchObject({ name: "restricted_api_key" });
 	});
 
+	it("answers a retried request with the refusal its email got, not as accepted", async () => {
+		const aws = fakeOutside();
+		const org = await orgWithKey();
+		const send = async (key: string) => {
+			const res = await call(
+				org.token,
+				"POST",
+				"/emails",
+				{
+					from: `x@${org.domain}`,
+					to: "c@cliente.test",
+					subject: "Application",
+					text: "t",
+				},
+				{ "idempotency-key": key },
+			);
+			return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+		};
+		aws.failNext(400, "MessageRejected");
+		const refused = await send("form-1");
+		expect(refused.status).toBe(422);
+		const again = await send("form-1");
+		expect(again.status).toBe(422);
+		expect(again.body).toMatchObject({ id: refused.body.id, message: refused.body.message });
+
+		// Put off, not refused: accepted, until its tries run out.
+		aws.failNext(500, "InternalFailure");
+		const waiting = await send("form-2");
+		expect(waiting.status).toBe(200);
+		expect(await send("form-2")).toEqual(waiting);
+		await db
+			.update(schema.emails)
+			.set({ status: "failed", error: "SES is down" })
+			.where(eq(schema.emails.id, waiting.body.id as string));
+		expect(await send("form-2")).toMatchObject({
+			status: 422,
+			body: { id: waiting.body.id, message: "SES is down" },
+		});
+		expect(aws.sends).toHaveLength(0);
+	});
+
 	it("takes a batch of 100 with one Idempotency-Key and answers the same ids again", async () => {
 		const aws = fakeOutside();
 		const org = await orgWithKey();

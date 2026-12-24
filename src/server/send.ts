@@ -503,8 +503,20 @@ async function record(prepared: Prepared[], guards: QueueGuard[] = []) {
 		if (results[start + i]?.results.length) throw guard.error;
 }
 
-/** Idempotency: the email already recorded under this key, if the request is the same. */
-async function replay(organizationId: string, key: string, hash: string, now: number) {
+/** A request's emails each have a key: the first the request's own, the others numbered. */
+const keyOf = (key: string, i: number) => (i === 0 ? key : `${key}#${i}`);
+
+/**
+ * Idempotency: what became of the emails already recorded under this key, if the request is the
+ * same. One that failed is still a failure: answered as accepted, nobody would try again.
+ */
+async function replay(
+	organizationId: string,
+	key: string,
+	hash: string,
+	count: number,
+	now: number,
+): Promise<SendResult[] | null> {
 	const e = schema.emails;
 	const row = await db
 		.select({ id: e.id, request_hash: e.request_hash, created_at: e.created_at })
@@ -523,7 +535,25 @@ async function replay(organizationId: string, key: string, hash: string, now: nu
 			"invalid_idempotent_request",
 			"This Idempotency-Key was used with another request",
 		);
-	return row.id;
+	const keys = Array.from({ length: count }, (_, i) => keyOf(key, i));
+	const rows = [];
+	for (const part of chunk(keys))
+		rows.push(
+			...(await db
+				.select({ id: e.id, status: e.status, error: e.error, key: e.idempotency_key })
+				.from(e)
+				.where(
+					and(eq(e.organization_id, organizationId), inArray(e.idempotency_key, part)),
+				)),
+		);
+	const byKey = new Map(rows.map((r) => [r.key, r]));
+	return keys.map((k) => {
+		const r = byKey.get(k);
+		if (!r) return { id: row.id, status: "queued" };
+		if (r.status !== "failed") return { id: r.id, status: r.status };
+		const error = new ApiError(422, "send_failed", r.error ?? "The email wasn't sent");
+		return { id: r.id, status: r.status, error };
+	});
 }
 
 /** A value SES accepts as a tag (letters, numbers, _ and -). */
@@ -794,43 +824,14 @@ export async function createEmails(
 		);
 	const hash = o.idempotencyKey ? await sha256Hex(JSON.stringify(inputs)) : null;
 	if (o.idempotencyKey && hash) {
-		const first = await replay(organizationId, o.idempotencyKey, hash, now);
-		if (first) {
-			const keys = inputs.map((_, i) =>
-				i === 0 ? (o.idempotencyKey as string) : `${o.idempotencyKey}#${i}`,
-			);
-			const rows: { id: string; status: EmailStatus; key: string | null }[] = [];
-			// D1 takes up to 100 parameters a statement.
-			for (let i = 0; i < keys.length; i += 90)
-				rows.push(
-					...(await db
-						.select({
-							id: schema.emails.id,
-							status: schema.emails.status,
-							key: schema.emails.idempotency_key,
-						})
-						.from(schema.emails)
-						.where(
-							and(
-								eq(schema.emails.organization_id, organizationId),
-								inArray(schema.emails.idempotency_key, keys.slice(i, i + 90)),
-							),
-						)),
-				);
-			const byKey = new Map(rows.map((r) => [r.key, r]));
-			return inputs.map((_, i) => {
-				const r = byKey.get(
-					i === 0 ? (o.idempotencyKey as string) : `${o.idempotencyKey}#${i}`,
-				);
-				return { id: r?.id ?? first, status: r?.status ?? "queued" };
-			});
-		}
+		const first = await replay(organizationId, o.idempotencyKey, hash, inputs.length, now);
+		if (first) return first;
 	}
 	const prepared: Prepared[] = [];
 	for (const [i, input] of inputs.entries()) {
 		const p = await prepare(ctx, input, { ...o, now, queue: o.queue || inputs.length > 1 });
 		if (o.idempotencyKey) {
-			p.row.idempotency_key = i === 0 ? o.idempotencyKey : `${o.idempotencyKey}#${i}`;
+			p.row.idempotency_key = keyOf(o.idempotencyKey, i);
 			p.row.request_hash = hash;
 		}
 		prepared.push(p);
@@ -855,8 +856,8 @@ export async function createEmails(
 	} catch (error) {
 		// Two requests with the same key at once: the other one recorded it.
 		if (o.idempotencyKey && /UNIQUE/.test(String(error)) && hash) {
-			const first = await replay(organizationId, o.idempotencyKey, hash, now);
-			if (first) return [{ id: first, status: "queued" }];
+			const first = await replay(organizationId, o.idempotencyKey, hash, inputs.length, now);
+			if (first) return first;
 		}
 		throw error;
 	}
