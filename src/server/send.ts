@@ -1,4 +1,4 @@
-import { and, eq, inArray, type SQL, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, lt, or, type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
 import { refuseFile } from "../lib/file-safety";
 import { suppressedAmong, undeliverable } from "./address-checks";
@@ -532,10 +532,22 @@ async function replay(
 		.from(e)
 		.where(and(eq(e.organization_id, organizationId), eq(e.idempotency_key, key)))
 		.get();
-	if (!row) return null;
-	// Keys last a day, as Resend's: after that the key is free again.
-	if (Date.parse(row.created_at) < now - 86_400_000) {
-		await db.update(e).set({ idempotency_key: null }).where(eq(e.id, row.id));
+	// Keys last a day, as Resend's: after that the key is free again, with a batch's numbered ones
+	// ("key#1"… sort between "key#" and "key$"), even if the first one was freed without them.
+	const old = iso(now - 86_400_000);
+	if (!row || row.created_at < old) {
+		const k = e.idempotency_key;
+		if (row || count > 1)
+			await db
+				.update(e)
+				.set({ idempotency_key: null })
+				.where(
+					and(
+						eq(e.organization_id, organizationId),
+						or(eq(k, key), and(gte(k, `${key}#`), lt(k, `${key}$`))),
+						lt(e.created_at, old),
+					),
+				);
 		return null;
 	}
 	if (row.request_hash !== hash)
@@ -627,7 +639,7 @@ export async function deliver(
 			// the email takes all of it.
 			...body,
 		},
-		{ id: row.id, asking: o.asking },
+		{ id: row.id, error: row.error, asking: o.asking },
 	);
 	if (externalId) return externalId;
 	const aws = await awsFor(ctx.id);

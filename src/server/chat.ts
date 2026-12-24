@@ -2483,8 +2483,8 @@ export async function notifyTeam(now = Date.now(), sender?: ChatSender) {
 					],
 				});
 			} else {
-				const { sendSystemEmail } = await import("./system-email");
-				for (const to of widget.notify) await sendSystemEmail({ to, subject, text, html });
+				const { emailEach } = await import("./system-email");
+				await emailEach(widget.notify, `chat:${id}:${newest}`, { subject, text, html });
 			}
 			await done();
 			sent++;

@@ -18,6 +18,13 @@ export class ApiError extends Error {
 	}
 }
 
+/** An email of a batch as the API answers it: a batch is a 200, so each says how it went. */
+export const batchItem = (r: { id: string; status: string; error?: ApiError }) => ({
+	id: r.id,
+	status: r.status,
+	...(r.error ? { error: { name: r.error.code, message: r.error.message } } : {}),
+});
+
 /** An email refused for good (send.ts): it's on record as failed, and trying again adds another. */
 export const isFinal = (error: unknown) =>
 	error instanceof ApiError && ["send_failed", "message_rejected"].includes(error.code);

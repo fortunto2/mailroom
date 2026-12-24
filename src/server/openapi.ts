@@ -150,7 +150,12 @@ export function buildOpenApiSpec(serverOrigin: string) {
 				post: {
 					tags: ["Emails"],
 					summary: "Send up to 100 emails in one batch",
-					responses: { "200": { description: "Batch queued ids" } },
+					responses: {
+						"200": {
+							description:
+								"Each email's id and status, and the error of one that failed",
+						},
+					},
 				},
 			},
 			"/emails/check": {

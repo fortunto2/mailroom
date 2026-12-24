@@ -582,7 +582,12 @@ async function signUp(request: Request, f: SignupForm, now: number, trusted = fa
 				queueGuards,
 			},
 		);
-		if (r?.error) console.error("signup: confirmation not sent", f.id, r.error.message);
+		// Nothing goes to this address (suppressed, or it takes no email): the form says the same, so
+		// it tells nobody which addresses are known here, and it doesn't count as a sign-up.
+		if (!r || r.error || r.status === "suppressed") {
+			console.error("signup: confirmation not sent", f.id, r?.status);
+			return done();
+		}
 	} catch (error) {
 		if (error === duplicate) return done();
 		if (error === overQuota) return full();

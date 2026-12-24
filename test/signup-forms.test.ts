@@ -13,6 +13,7 @@ import {
 	signUpWith,
 	updateForm,
 } from "@/server/signup-forms";
+import { addSuppression } from "@/server/suppressions";
 import { fakeOutside, seedOrg, uid } from "./helpers";
 
 /** Confirming a sign-up: the link's page posts its token back. */
@@ -452,6 +453,34 @@ describe("sign-ups from a site's server", () => {
 			}),
 		);
 		expect(res.status).toBe(202);
+	});
+
+	it("counts nobody whose confirmation can't go, and answers them the same", async () => {
+		const { org, form } = await setUp();
+		fakeOutside({ deadDomains: ["no-existe.test"] });
+		const left = `left-${uid()}@cliente.test`;
+		await addSuppression(org.id, left);
+		const signUps = async () =>
+			(
+				await db
+					.select({ n: schema.signupForms.signups })
+					.from(schema.signupForms)
+					.where(eq(schema.signupForms.id, form.id))
+					.get()
+			)?.n;
+		const answers = [];
+		for (const email of [left, `a-${uid()}@no-existe.test`])
+			answers.push(await signUpWith(form.id, { email }, { ip: null, origin: null }));
+		expect(await signUps()).toBe(0);
+		answers.push(
+			await signUpWith(
+				form.id,
+				{ email: `ok-${uid()}@cliente.test` },
+				{ ip: null, origin: null },
+			),
+		);
+		expect(await signUps()).toBe(1);
+		for (const a of answers) expect(a).toEqual(answers[2]);
 	});
 
 	it("queues one confirmation when public and API requests arrive together", async () => {

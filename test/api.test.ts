@@ -297,6 +297,37 @@ describe("API", () => {
 		expect(aws.sends).toHaveLength(0);
 	});
 
+	it("says which emails of a batch failed or were only suppressed", async () => {
+		fakeOutside({ deadDomains: ["no-existe.test"] });
+		const org = await orgWithKey();
+		await addSuppression(org.id, "left@cliente.test");
+		const res = await call(
+			org.token,
+			"POST",
+			"/emails/batch",
+			["a@no-existe.test", "left@cliente.test"].map((to) => ({
+				from: `x@${org.domain}`,
+				to,
+				subject: "s",
+				text: "t",
+			})),
+		);
+		expect(res.status).toBe(200);
+		expect(await res.json()).toEqual({
+			data: [
+				{
+					id: expect.any(String),
+					status: "failed",
+					error: {
+						name: "send_failed",
+						message: expect.stringContaining("a@no-existe.test"),
+					},
+				},
+				{ id: expect.any(String), status: "suppressed" },
+			],
+		});
+	});
+
 	it("takes a batch of 100 with one Idempotency-Key and answers the same ids again", async () => {
 		const aws = fakeOutside();
 		const org = await orgWithKey();

@@ -3,7 +3,7 @@ import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { db, schema } from "@/server/db";
 import { forgetOrg } from "@/server/org";
-import { sendSystemEmail } from "@/server/system-email";
+import { emailEach, sendSystemEmail } from "@/server/system-email";
 import { fakeOutside, seedOrg } from "./helpers";
 
 const vars = env as unknown as {
@@ -53,6 +53,25 @@ describe("system emails", () => {
 			.from(schema.emails)
 			.where(eq(schema.emails.organization_id, org.id));
 		expect(logged).toHaveLength(0);
+	});
+
+	it("to several people, tried again, go only to who they didn't reach", async () => {
+		const aws = fakeOutside();
+		vars.SYSTEM_FROM = "Mailroom <no-reply@mailroom-platform.test>";
+		const to = ["a@cliente.test", "b@cliente.test", "c@cliente.test"];
+		const reached = () =>
+			aws.sends.map((s) => (s.body.Destination as { ToAddresses: string[] }).ToAddresses[0]);
+		aws.failNext(500, "InternalFailure");
+		await expect(emailEach(to, "notice-1", message)).rejects.toThrow();
+		expect(reached()).toEqual(["b@cliente.test", "c@cliente.test"]);
+		await emailEach(to, "notice-1", message);
+		await emailEach(to, "notice-1", message);
+		expect(reached()).toEqual(["b@cliente.test", "c@cliente.test", "a@cliente.test"]);
+		// Refused for good: the others get it, and it isn't tried again.
+		aws.failNext(400, "BadRequestException");
+		await emailEach(to, "notice-2", message);
+		await emailEach(to, "notice-2", message);
+		expect(reached().slice(3)).toEqual(["b@cliente.test", "c@cliente.test"]);
 	});
 
 	it("go through Cloudflare's Email Sending when it's set up, without touching SES", async () => {
