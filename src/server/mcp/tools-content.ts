@@ -106,7 +106,7 @@ export const CONTENT_TOOLS: Tool[] = [
 			const org = orgAt(ctx, a.organization, "broadcasts:edit");
 			const x = await getBroadcast(await brandsOf(org.id), a.broadcast as string);
 			const to = addressList(a.to);
-			return { id: await sendBroadcastTest(org.id, x, to, "mcp"), to };
+			return { ...(await sendBroadcastTest(org.id, x, to, "mcp")), to };
 		},
 	},
 	{
@@ -183,7 +183,7 @@ export const CONTENT_TOOLS: Tool[] = [
 		run: async (a, ctx) => {
 			const org = orgAt(ctx, a.organization, "templates:edit");
 			await getTemplate(org.id, a.template as string);
-			const id = await sendTemplateTest(
+			return sendTemplateTest(
 				org.id,
 				{
 					template: a.template as string,
@@ -193,7 +193,6 @@ export const CONTENT_TOOLS: Tool[] = [
 				},
 				"mcp",
 			);
-			return { id };
 		},
 	},
 

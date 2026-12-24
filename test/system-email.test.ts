@@ -1,10 +1,12 @@
 import { env } from "cloudflare:workers";
 import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { auth } from "@/server/auth";
 import { db, schema } from "@/server/db";
+import { applySesEvent } from "@/server/events";
 import { forgetOrg } from "@/server/org";
 import { emailEach, sendSystemEmail } from "@/server/system-email";
-import { fakeOutside, seedOrg } from "./helpers";
+import { fakeOutside, seedOrg, uid } from "./helpers";
 
 const vars = env as unknown as {
 	SYSTEM_FROM?: string;
@@ -107,5 +109,80 @@ describe("system emails", () => {
 		await sendSystemEmail(message);
 		expect(aws.sends).toHaveLength(1);
 		expect(aws.sends[0]?.body.TenantName).toBe(`mailroom-${org.slug}`);
+	});
+});
+
+describe("sign-in emails", () => {
+	const ask = () =>
+		auth().api.sendVerificationOTP({
+			body: { email: "admin@mailroom.test", type: "sign-in" },
+		});
+
+	it("keep the code out of the subject, and out of the emails of who owns the domain", async () => {
+		const aws = fakeOutside();
+		const org = await seedOrg();
+		vars.SYSTEM_FROM = `Mailroom <no-reply@${org.domain}>`;
+		await ask();
+		await vi.waitFor(() => expect(aws.sends).toHaveLength(1));
+		const { body } = aws.sends[0] as { body: Record<string, unknown> };
+		const raw = atob((body.Content as { Raw: { Data: string } }).Raw.Data);
+		expect(raw).toContain("Subject: Your Mailroom sign-in code");
+		// SES reports it with the domain's own configuration set: that doesn't record it either.
+		expect(body.ConfigurationSetName).toBeUndefined();
+		const sending = await db
+			.select({ set: schema.orgSending.configuration_set })
+			.from(schema.orgSending)
+			.where(eq(schema.orgSending.organization_id, org.id))
+			.get();
+		const tags = body.EmailTags as { Name: string; Value: string }[];
+		const event = {
+			eventType: "Send",
+			mail: {
+				messageId: `0100-secret-${uid()}`,
+				timestamp: new Date().toISOString(),
+				destination: ["admin@mailroom.test"],
+				commonHeaders: { subject: "Your Mailroom sign-in code" },
+				tags: {
+					"ses:configuration-set": [sending?.set],
+					...Object.fromEntries((tags ?? []).map((t) => [t.Name, [t.Value]])),
+				},
+			},
+		};
+		await applySesEvent(event as never, `ev-${uid()}`);
+		const kept = await db
+			.select()
+			.from(schema.emails)
+			.where(eq(schema.emails.organization_id, org.id));
+		expect(kept).toHaveLength(0);
+	});
+
+	it("are printed by a deployment with no sender only for its admins, who have no other way in", async () => {
+		fakeOutside();
+		const lines: string[] = [];
+		const spies = (["log", "error", "warn"] as const).map((k) =>
+			vi.spyOn(console, k).mockImplementation((...a) => void lines.push(a.join(" "))),
+		);
+		const printed = async (m: Parameters<typeof sendSystemEmail>[0]) => {
+			lines.length = 0;
+			await sendSystemEmail(m);
+			return lines.join();
+		};
+		const admin = "admin@mailroom.test";
+		try {
+			expect(await printed(message)).toContain("123456");
+			vi.stubEnv("PROD", true);
+			expect(await printed({ ...message, to: admin, secret: true })).toContain("123456");
+			for (const m of [
+				{ ...message, secret: true },
+				{ ...message, to: admin },
+			]) {
+				const said = await printed(m);
+				expect(said).toMatch(/not sent/);
+				expect(said).not.toMatch(/123456|código|@/);
+			}
+		} finally {
+			vi.unstubAllEnvs();
+			for (const x of spies) x.mockRestore();
+		}
 	});
 });

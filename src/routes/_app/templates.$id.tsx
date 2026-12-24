@@ -979,7 +979,7 @@ function SendTest({
 						e.preventDefault();
 						setBusy(true);
 						try {
-							const { id } = await sendTemplateTestFn({
+							const { id, status, message } = await sendTemplateTestFn({
 								data: {
 									id: template.id,
 									to,
@@ -987,7 +987,7 @@ function SendTest({
 									variables: previewValues(template.variables),
 								},
 							});
-							toast.success("Test sent");
+							toast[status === "sent" ? "success" : "info"](message);
 							onOpenChange(false);
 							if (id) await router.navigate({ to: "/emails/$id", params: { id } });
 						} catch (error) {

@@ -124,12 +124,12 @@ describe("templates", () => {
 		const { id } = (await made.json()) as { id: string };
 		await call(org.token, "POST", `/templates/${id}/publish`);
 
-		const toContact = await sendTemplateTest(
+		const { id: toContact } = await sendTemplateTest(
 			org.id,
 			{ template: id, to: ["prof@uni.test"] },
 			"dashboard",
 		);
-		const toStranger = await sendTemplateTest(
+		const { id: toStranger } = await sendTemplateTest(
 			org.id,
 			{ template: id, to: ["x@else.test"] },
 			"dashboard",
@@ -152,7 +152,8 @@ describe("templates", () => {
 			.from(schema.broadcasts)
 			.where(eq(schema.broadcasts.id, bid))
 			.get();
-		const test = await sendBroadcastTest(org.id, x as never, ["prof@uni.test"], "dashboard");
+		const to = ["prof@uni.test"];
+		const { id: test } = await sendBroadcastTest(org.id, x as never, to, "dashboard");
 		expect((await storedContent(test as string))?.content.html).toBe("<p>Dear Dr. Marie</p>");
 		expect(rawOf(aws.sends.at(-1) as never)).toContain("Subject: [Test] Hi Marie");
 	});
@@ -185,7 +186,7 @@ describe("templates", () => {
 			.from(schema.broadcasts)
 			.where(eq(schema.broadcasts.id, ((await b.json()) as { id: string }).id))
 			.get();
-		const first = await sendBroadcastTest(org.id, x as never, to, "dashboard");
+		const { id: first } = await sendBroadcastTest(org.id, x as never, to, "dashboard");
 		expect(await sentTo()).toEqual([
 			{ to: ["marie@uni.test"], subject: "[Test] Hi Marie", status: "sent" },
 			{ to: ["x@else.test"], subject: "[Test] Hi there", status: "sent" },
@@ -321,6 +322,25 @@ describe("templates", () => {
 			]);
 		});
 
+		it("doesn't call a test sent while one of its emails hasn't gone", async () => {
+			const { aws, send } = await setUpTest();
+			expect(await send("a@else.test")).toMatchObject({
+				status: "sent",
+				message: "Test sent",
+			});
+			aws.failNext(500, "InternalFailure");
+			const open = await send("b@else.test", "c@else.test");
+			expect(open.status).toBe("queued");
+			expect(open.message).toMatch(/Not confirmed yet/);
+			// The page it opens is that email's.
+			const row = await db
+				.select({ to: schema.emails.to })
+				.from(schema.emails)
+				.where(eq(schema.emails.id, open.id as string))
+				.get();
+			expect(row?.to).toEqual(["b@else.test"]);
+		});
+
 		it("shows each address only the blocks its contact would get", async () => {
 			const block = (id: string, html: string, segment?: string) => ({
 				id,
@@ -339,7 +359,7 @@ describe("templates", () => {
 			await upsertContact(org.id, { email: "pro@uni.test", segments: [segment] });
 			await upsertContact(org.id, { email: "free@uni.test" });
 			const html = async (to: string) =>
-				(await storedContent((await send(to)) as string))?.content.html;
+				(await storedContent((await send(to)).id as string))?.content.html;
 			expect(await html("Pro <PRO@uni.test>")).toContain("PRO CODE");
 			for (const to of ["free@uni.test", "stranger@uni.test"]) {
 				expect(await html(to)).toContain("Hello all");

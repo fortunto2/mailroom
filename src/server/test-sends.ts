@@ -20,7 +20,7 @@ type Source = SendOptions["source"];
 
 /**
  * One email per test address, sent now (a batch would be queued, and a refusal known only later);
- * the first one's id. One that doesn't go (refused, suppressed, a failure on the way) doesn't stop
+ * the id and status of the first one, or of one not confirmed yet. One that doesn't go (refused, suppressed, a failure on the way) doesn't stop
  * the others: the error names each and why, so only those need another try. `make` fills the
  * content for the first of the addresses it's given.
  */
@@ -37,7 +37,7 @@ async function sendEach(
 	const inputs = [];
 	for (const address of once.values()) inputs.push(await make([address]));
 	const brand = await brandForSend(organizationId, inputs);
-	const sent: (string | undefined)[] = [];
+	const sent: SendResult[] = [];
 	const refused: { to: string; error: unknown }[] = [];
 	for (const input of inputs) {
 		const error = await createEmails(brand, [input], {
@@ -47,7 +47,7 @@ async function sendEach(
 		}).then(
 			async ([r]) => {
 				const why = r && (r.error ?? (await notSent(r)));
-				if (!why) sent.push(r?.id);
+				if (r && !why) sent.push(r);
 				return why;
 			},
 			(e) => e ?? new Error("Unknown error"),
@@ -64,7 +64,13 @@ async function sendEach(
 				.map((r) => `${r.to} (${r.error instanceof Error ? r.error.message : r.error})`)
 				.join("; ")}`,
 		);
-	return sent[0] ?? null;
+	// One that hasn't gone yet (put off, or its provider didn't answer) is the one to look at.
+	const open = sent.find((r) => r.status !== "sent");
+	return {
+		id: (open ?? sent[0])?.id ?? null,
+		status: (open ?? sent[0])?.status ?? null,
+		message: open ? "Not confirmed yet: the email's page shows if it went" : "Test sent",
+	};
 }
 
 /** Why an email was recorded and not sent: its address is suppressed, or takes no email. */
