@@ -84,7 +84,6 @@ theirs = ["test/fixtures/*.pem"]   # a fake signing pair the SNS tests verify ag
 "src/routes/_app/templates.$id.tsx" = 1054
 "src/server/api.ts" = 2226
 "src/server/automations.ts" = 2131
-"src/server/broadcasts.ts" = 1018
 "src/server/chat-widget.js" = 3838
 "src/server/chat.ts" = 2747
 "src/server/conversations.ts" = 2487

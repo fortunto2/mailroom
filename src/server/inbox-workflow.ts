@@ -994,6 +994,7 @@ export function assess(m: {
 	spf?: string | null;
 	dkim?: string | null;
 	dmarc?: string | null;
+	subject?: string | null;
 	text?: string | null;
 	html?: string | null;
 	/** The brand's own domains, for lookalikes. */
@@ -1010,9 +1011,8 @@ export function assess(m: {
 		});
 	else if (m.spf === "FAIL" && m.dkim === "FAIL")
 		reasons.push({ code: "auth", text: "It failed both SPF and DKIM", points: 30 });
-	const body = `${m.text ?? ""}\n${(m.html ?? "").replace(/<[^>]+>/g, " ")}`.slice(0, 200_000);
-	const injection = INJECTION.find((r) => r.test(body));
-	if (injection)
+	const body = [m.subject, m.text, m.html?.replace(/<[^>]+>/g, " ")].join("\n").slice(0, 2e5);
+	if (INJECTION.some((r) => r.test(body)))
 		reasons.push({
 			code: "prompt_injection",
 			text: "It has text that tries to give an AI instructions",

@@ -1,6 +1,6 @@
 import { and, desc, eq, or } from "drizzle-orm";
 import { z } from "zod";
-import { type EmailDoc, parseDoc, renderEmail } from "../lib/email-doc";
+import { type EmailDoc, hasBlockConditions, parseDoc, renderEmail } from "../lib/email-doc";
 import { contactKeyMixups, fill, fillOnly, htmlToText } from "../lib/template-fill";
 import { bareAddress } from "./aws/mime";
 import { db, schema } from "./db";
@@ -172,6 +172,29 @@ export function designFilled(design: EmailDoc, values: Record<string, unknown>) 
 	} catch {
 		return null;
 	}
+}
+
+/**
+ * A broadcast's HTML for one address, before its values are filled in: with conditional blocks,
+ * only those its contact should see (none of a segment's, for an address that isn't a contact).
+ */
+export async function htmlFor(
+	x: { design: EmailDoc | null; html: string; subject: string; organization_id: string },
+	address: string,
+	values: Record<string, string | number | null | undefined>,
+) {
+	if (!x.design || !hasBlockConditions(x.design)) return x.html;
+	const { contacts: c, contactSegments: cs, segments: s } = schema;
+	const segments = await db
+		.select({ id: s.id, name: s.name })
+		.from(cs)
+		.innerJoin(c, eq(c.id, cs.contact_id))
+		.innerJoin(s, eq(s.id, cs.segment_id))
+		.where(and(eq(c.organization_id, x.organization_id), eq(c.email, address)));
+	return renderEmail(x.design, {
+		title: x.subject,
+		context: { values, segments: segments.flatMap((r) => [r.id, r.name]) },
+	});
 }
 
 /** A template by id or alias, of the organization. */

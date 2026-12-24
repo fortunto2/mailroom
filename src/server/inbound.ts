@@ -839,11 +839,8 @@ export async function receiveMessage(m: Arrival, now = Date.now()): Promise<Rece
 		// Spam, phishing or prompt injection: agents may have it held from them.
 		const flags = assess({
 			from,
-			spam: m.verdicts.spam,
-			virus: m.verdicts.virus,
-			spf: m.verdicts.spf,
-			dkim: m.verdicts.dkim,
-			dmarc: m.verdicts.dmarc,
+			...m.verdicts,
+			subject,
 			text: parsed?.text ?? null,
 			html: typeof parsed?.html === "string" ? parsed.html : null,
 			own: await ownDomains(o.brandId),
