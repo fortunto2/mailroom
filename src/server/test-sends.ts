@@ -9,14 +9,16 @@ import { type Broadcast, escapeHtml } from "./broadcasts";
 import { contactValuesAt } from "./contacts";
 import { kickDispatcher, rateGate } from "./dispatcher";
 import { baseUrl } from "./env";
+import { ApiError } from "./errors";
 import { brandForSend, createEmails, parseSend, type SendOptions } from "./send";
 import { applyTemplate } from "./templates";
 
 type Source = SendOptions["source"];
 
 /**
- * One email per test address, all recorded or none; the first one's id. `make` fills the content
- * for the first of the addresses it's given.
+ * One email per test address, sent now (a batch would be queued, and a refusal known only later);
+ * the first one's id. An address that's refused doesn't stop the others: the error names it.
+ * `make` fills the content for the first of the addresses it's given.
  */
 async function sendEach(
 	organizationId: string,
@@ -29,13 +31,26 @@ async function sendEach(
 	const inputs = [];
 	for (const address of new Set(to)) inputs.push(await make([address]));
 	const brand = await brandForSend(organizationId, inputs);
-	const results = await createEmails(brand, inputs, {
-		source,
-		kick: kickDispatcher,
-		gate: rateGate,
-	});
-	const refused = results.find((r) => r.error);
-	if (refused) throw refused.error;
+	const results = [];
+	for (const input of inputs) {
+		const [r] = await createEmails(brand, [input], {
+			source,
+			kick: kickDispatcher,
+			gate: rateGate,
+		});
+		results.push({ to: input.to.join(", "), id: r?.id, error: r?.error });
+	}
+	const refused = results.flatMap((r) => (r.error ? [{ to: r.to, error: r.error }] : []));
+	const [first] = refused;
+	if (first && results.length === 1) throw first.error;
+	if (first)
+		throw new ApiError(
+			first.error.status,
+			first.error.code,
+			`The test was refused for ${refused.length} of ${results.length} addresses: ${refused
+				.map((r) => `${r.to} (${r.error.message})`)
+				.join("; ")}`,
+		);
 	return results[0]?.id ?? null;
 }
 

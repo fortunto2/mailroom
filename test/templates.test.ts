@@ -1,11 +1,9 @@
-import { env, runInDurableObject } from "cloudflare:test";
-import { and, eq, inArray } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
 import { contactKeyMixups, fillOnly, toContactKeys } from "@/lib/template-fill";
 import { handleApi } from "@/server/api";
 import { createKey } from "@/server/api-keys";
 import { db, schema } from "@/server/db";
-import type { Dispatcher } from "@/server/dispatcher";
 import { storedContent } from "@/server/send";
 import { fill, htmlToText } from "@/server/templates";
 import { sendBroadcastTest, sendTemplateTest } from "@/server/test-sends";
@@ -32,26 +30,6 @@ async function orgWithKey() {
 	const org = await seedOrg();
 	const { token } = await createKey({ organizationId: org.id, name: "test", permission: "full" });
 	return { ...org, token };
-}
-
-/** Lets the Dispatcher send what an organization has queued, so none of it goes in a later test. */
-async function drain(organizationId: string) {
-	const dispatcher = env.DISPATCHER.get(env.DISPATCHER.idFromName("dispatcher"));
-	const e = schema.emails;
-	await vi.waitFor(async () => {
-		await runInDurableObject(dispatcher, (o: Dispatcher) => o.alarm());
-		const left = await db
-			.select({ id: e.id })
-			.from(e)
-			.where(
-				and(
-					eq(e.organization_id, organizationId),
-					inArray(e.status, ["queued", "sending"]),
-				),
-			);
-		expect(left).toHaveLength(0);
-	});
-	await runInDurableObject(dispatcher, (_o: Dispatcher, state) => state.storage.deleteAlarm());
 }
 
 const rawOf = (send: { body: Record<string, unknown> }) =>
@@ -188,7 +166,11 @@ describe("templates", () => {
 		const sentTo = async () =>
 			(
 				await db
-					.select({ to: schema.emails.to, subject: schema.emails.subject })
+					.select({
+						to: schema.emails.to,
+						subject: schema.emails.subject,
+						status: schema.emails.status,
+					})
 					.from(schema.emails)
 					.where(eq(schema.emails.organization_id, org.id))
 			).sort((a, b) => String(a.to).localeCompare(String(b.to)));
@@ -202,11 +184,10 @@ describe("templates", () => {
 			.get();
 		const first = await sendBroadcastTest(org.id, x as never, to, "dashboard");
 		expect(await sentTo()).toEqual([
-			{ to: ["marie@uni.test"], subject: "[Test] Hi Marie" },
-			{ to: ["x@else.test"], subject: "[Test] Hi there" },
+			{ to: ["marie@uni.test"], subject: "[Test] Hi Marie", status: "sent" },
+			{ to: ["x@else.test"], subject: "[Test] Hi there", status: "sent" },
 		]);
 		expect((await storedContent(first as string))?.content.html).toBe("<p>marie@uni.test</p>");
-		await drain(org.id);
 		await db.delete(schema.emails).where(eq(schema.emails.organization_id, org.id));
 
 		const made = await call(org.token, "POST", "/templates", {
@@ -218,11 +199,9 @@ describe("templates", () => {
 		const { id } = (await made.json()) as { id: string };
 		await sendTemplateTest(org.id, { template: id, to }, "dashboard");
 		expect(await sentTo()).toEqual([
-			{ to: ["marie@uni.test"], subject: "Hi Marie" },
-			{ to: ["x@else.test"], subject: "Hi there" },
+			{ to: ["marie@uni.test"], subject: "Hi Marie", status: "sent" },
+			{ to: ["x@else.test"], subject: "Hi there", status: "sent" },
 		]);
-
-		await drain(org.id);
 
 		// The cap on one test's addresses still holds, and nobody is still an error.
 		const many = Array.from({ length: 51 }, (_, i) => `p${i}@else.test`);
@@ -233,6 +212,47 @@ describe("templates", () => {
 			await expect(
 				sendTemplateTest(org.id, { template: id, to: list }, "mcp"),
 			).rejects.toThrow("1 to 50");
+		}
+	});
+
+	it("tells the person testing which addresses were refused, and still sends the others", async () => {
+		const aws = fakeOutside();
+		const org = await orgWithKey();
+		const letter = { from: `Uni <news@${org.domain}>`, subject: "Hi", html: "<p>Hi</p>" };
+		const b = await call(org.token, "POST", "/broadcasts", letter);
+		const x = await db
+			.select()
+			.from(schema.broadcasts)
+			.where(eq(schema.broadcasts.id, ((await b.json()) as { id: string }).id))
+			.get();
+		const made = await call(org.token, "POST", "/templates", {
+			name: "Letter",
+			...letter,
+			publish: true,
+		});
+		const { id } = (await made.json()) as { id: string };
+		const tests = [
+			(to: string[]) => sendBroadcastTest(org.id, x as never, to, "dashboard"),
+			(to: string[]) => sendTemplateTest(org.id, { template: id, to }, "mcp"),
+		];
+		for (const send of tests) {
+			aws.sends.length = 0;
+			aws.failNext(400, "MessageRejected");
+			await expect(send(["a@else.test", "b@else.test"])).rejects.toMatchObject({
+				code: "message_rejected",
+				message:
+					"The test was refused for 1 of 2 addresses: a@else.test (fake MessageRejected)",
+			});
+			expect(aws.sends.map((s) => s.body.Destination)).toMatchObject([
+				{ ToAddresses: ["b@else.test"] },
+			]);
+
+			// One address: SES's own words.
+			aws.failNext(400, "MessageRejected");
+			await expect(send(["a@else.test"])).rejects.toMatchObject({
+				code: "message_rejected",
+				message: "fake MessageRejected",
+			});
 		}
 	});
 
