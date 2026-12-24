@@ -4,40 +4,10 @@ import { bareAddress, buildMime, encodeAddress, utf8Base64 } from "./aws/mime";
 import { sendRaw } from "./aws/ses";
 import { db, schema } from "./db";
 import { aws, awsConfigured, cfg, isAdminEmail } from "./env";
+import { SECRET_TAG, secretMark } from "./events";
 import { orgContext, tenantSends } from "./org";
 import { awsFor } from "./org-aws";
 import { createEmails } from "./send";
-
-/** On a `secret` email sent through SES: its events aren't any organization's (isSecretMail). */
-const SECRET_TAG = "mailroom_secret";
-
-/**
- * The tag's value for this recipient, signed: someone sending over SMTP can add any tag, and with
- * this one made up their emails, bounces and complaints would go unseen.
- */
-async function secretMark(to: string) {
-	const key = await crypto.subtle.importKey(
-		"raw",
-		new TextEncoder().encode(
-			`system-email:${(cfg() as { BETTER_AUTH_SECRET?: string }).BETTER_AUTH_SECRET ?? ""}`,
-		),
-		{ name: "HMAC", hash: "SHA-256" },
-		false,
-		["sign"],
-	);
-	const address = new TextEncoder().encode(bareAddress(to).toLowerCase());
-	const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, address));
-	return [...mac].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-/** Whether an SES event is about one of our `secret` emails. */
-export async function isSecretMail(mail?: {
-	destination?: string[];
-	tags?: Record<string, string[]>;
-}) {
-	const mark = mail?.tags?.[SECRET_TAG]?.[0];
-	return !!mark && mark === (await secretMark(mail?.destination?.[0] ?? ""));
-}
 
 /**
  * The platform's own emails (sign-in codes, invitations, alerts). They go first through
