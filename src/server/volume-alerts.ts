@@ -18,7 +18,7 @@ function spike(hours: number[], offset: number) {
 	return count >= 30 && count > 1.5 * median ? { count, median } : null;
 }
 
-// Fork: warns brand admins when a day's mail or sign-ups spike; cron.ts calls it hourly.
+// Fork: warns brand admins when a day's mail or sign-up confirmation requests spike; cron.ts calls it hourly.
 // Bucket relative to the scheduled minute. The extra hour reconstructs the previous check.
 // Count accepted send requests, including confirmations, before delivery or bounce.
 export async function checkVolumeAlerts(now: number) {
