@@ -61,6 +61,13 @@ export async function sendSystemEmail(m: {
 		if (r?.error) throw r.error;
 		return;
 	}
+	if (owner && m.secret) {
+		// The organization may send through Resend or Postmark, with SES still in its sandbox.
+		const { sendViaExternalTransport } = await import("./transports");
+		const letter = { from, to: [m.to], subject: m.subject, text: m.text, html: m.html };
+		const id = crypto.randomUUID();
+		if (await sendViaExternalTransport(owner.organization_id, letter, { id })) return;
+	}
 	await sendRaw(owner && m.secret ? await awsFor(owner.organization_id) : aws(), {
 		raw: utf8Base64(
 			buildMime({ from, to: [m.to], subject: m.subject, text: m.text, html: m.html }),

@@ -6,6 +6,7 @@ import { db, schema } from "@/server/db";
 import { applySesEvent } from "@/server/events";
 import { forgetOrg } from "@/server/org";
 import { emailEach, sendSystemEmail } from "@/server/system-email";
+import { saveBrandTransport } from "@/server/transports";
 import { fakeOutside, seedOrg, uid } from "./helpers";
 
 const vars = env as unknown as {
@@ -149,6 +150,33 @@ describe("sign-in emails", () => {
 			},
 		};
 		await applySesEvent(event as never, `ev-${uid()}`);
+		const kept = await db
+			.select()
+			.from(schema.emails)
+			.where(eq(schema.emails.organization_id, org.id));
+		expect(kept).toHaveLength(0);
+	});
+
+	it("go through the provider of who owns the domain, unrecorded too", async () => {
+		const letters: { to: string[]; text: string }[] = [];
+		const aws = fakeOutside({
+			extra: (url, init) => {
+				if (url.host !== "api.resend.com") return;
+				letters.push(JSON.parse(String(init?.body)));
+				return Response.json({ id: `m-${uid()}` });
+			},
+		});
+		const org = await seedOrg();
+		await saveBrandTransport(org.id, {
+			provider: "resend",
+			api_key: "key_123456",
+			enabled: true,
+		});
+		vars.SYSTEM_FROM = `Mailroom <no-reply@${org.domain}>`;
+		await ask();
+		await vi.waitFor(() => expect(letters).toHaveLength(1));
+		expect(letters[0]?.to).toEqual(["admin@mailroom.test"]);
+		expect(aws.sends).toHaveLength(0);
 		const kept = await db
 			.select()
 			.from(schema.emails)
