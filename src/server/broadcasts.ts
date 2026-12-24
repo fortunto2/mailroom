@@ -800,22 +800,32 @@ async function decideTests(now: number) {
 		if (!ab) continue;
 		const stats = await testStats(x.id, now);
 		// The wait counts from the test's last email out: a paused or warming-up domain holds them.
-		const ends = Math.max(0, ...stats.map((s) => s.last_out)) + ab.wait_minutes * 60_000;
+		const wait = ab.wait_minutes * 60_000;
+		const ends = Math.max(0, ...stats.map((s) => s.last_out)) + wait;
 		// Only a version that went out can win.
 		const rate = (s: (typeof stats)[number]) =>
 			(ab.metric === "clicks" ? s.clicked : s.opened) / s.sent;
 		const [best] = stats
 			.filter((s) => s.sent)
 			.sort((p, q) => rate(q) - rate(p) || p.variant - q.variant);
+		// None did: the rest wait instead of getting an arbitrary version, looked at again after
+		// another wait. (A segment too small to have a test just gets A.)
+		const again = ends > now ? ends : stats.length && !best ? now + wait : null;
+		const error = "No email of the A/B test went out: the rest is on hold until one does";
 		const decided = {
 			ab_test: { ...ab, winner: best?.variant ?? 0 },
 			status: "sending" as const,
 			cursor: null,
+			error: null,
 			updated_at: iso(now),
 		};
 		await db
 			.update(b)
-			.set(ends > now ? { test_ends_at: iso(ends) } : decided)
+			.set(
+				again
+					? { test_ends_at: iso(again), error: best || ends > now ? null : error }
+					: decided,
+			)
 			.where(and(eq(b.id, x.id), eq(b.status, "testing")));
 	}
 }

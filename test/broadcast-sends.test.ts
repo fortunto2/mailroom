@@ -156,6 +156,39 @@ describe("A/B tests", () => {
 		expect(await broadcast(b.id)).toMatchObject({ status: "sent", ab_test: { winner: 1 } });
 	});
 
+	it("holds the rest while no email of the test went out", async () => {
+		const { org, b } = await setUp(60);
+		const t0 = Date.parse("2026-11-10T12:00:00Z");
+		const min = 60_000;
+		await sendBroadcast(org.id, b.id, null, t0, {
+			ab_test: { subjects: ["Subject B"], metric: "opens", size: 50, wait_minutes: 60 },
+		});
+		await runBroadcasts(t0, b.id);
+		const test = await emailsOf(b.id);
+		const e = schema.emails;
+		await db.update(e).set({ status: "failed" }).where(eq(e.broadcast_id, b.id));
+		expect(await runBroadcasts(t0 + 61 * min)).toBe(0);
+		expect(await broadcast(b.id)).toMatchObject({
+			status: "testing",
+			test_ends_at: new Date(t0 + 121 * min).toISOString(),
+			ab_test: { winner: null },
+			error: expect.stringMatching(/No email of the A\/B test went out/),
+		});
+
+		// SES's late word that one did go: it has something to go by, and the rest is sent.
+		const b1 = test.find((x) => x.variant === 1)?.id as string;
+		await db
+			.update(e)
+			.set({ status: "sent", sent_at: new Date(t0).toISOString() })
+			.where(eq(e.id, b1));
+		expect(await runBroadcasts(t0 + 121 * min)).toBe(60 - test.length);
+		expect(await broadcast(b.id)).toMatchObject({
+			status: "sent",
+			ab_test: { winner: 1 },
+			error: null,
+		});
+	});
+
 	it("can't be combined with a local-time send", async () => {
 		const { org, b } = await setUp(1);
 		await expect(
