@@ -49,6 +49,7 @@ export type FormDesign = {
 	proof: string;
 	success_title: string;
 	success: string;
+	/** Fork: the language of the confirmation email. */
 	confirmation_language: "en" | "ru";
 	/** The split template's picture (https). */
 	image_url: string;

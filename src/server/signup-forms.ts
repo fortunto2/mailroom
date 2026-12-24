@@ -544,6 +544,7 @@ async function signUp(request: Request, f: SignupForm, now: number, trusted = fa
 	const brand = await brandName(f.organization_id);
 	const { createEmails, parseSend } = await import("./send");
 	const { kickDispatcher } = await import("./dispatcher");
+	// Fork: the confirmation email in Russian when the form asks for it.
 	const language = parseDesign(f.design).confirmation_language;
 	const russian = language === "ru";
 	const heading = russian ? "Подтвердите подписку" : "Confirm your subscription";
