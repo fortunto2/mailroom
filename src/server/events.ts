@@ -10,7 +10,7 @@ import { markDelivered } from "./mailbox-checks";
 import { brandsOfOrganization, ownAccountByTopic } from "./org-aws";
 import { getSetting, setSetting } from "./settings";
 import { advanceStatus } from "./status";
-import { SECRET_TAG } from "./system-email";
+import { isSecretMail } from "./system-email";
 import { dayOf, iso } from "./time";
 import { emitEvent, type WebhookEvent } from "./webhooks";
 
@@ -156,7 +156,7 @@ async function emailOf(e: SesEvent, now: number, brands?: string[]) {
 		const row = await db.select().from(em).where(eq(em.id, ours)).get();
 		if (row) return row;
 	}
-	if (!messageId || e.mail?.tags?.[SECRET_TAG]) return null;
+	if (!messageId || (await isSecretMail(e.mail))) return null;
 	const known = await db.select().from(em).where(eq(em.message_id, messageId)).get();
 	if (known) return known;
 	// Sent over SMTP with one of our configuration sets: recorded now.
