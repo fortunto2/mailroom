@@ -771,7 +771,11 @@ function fnv(s: string) {
 }
 
 /** How each version of a broadcast's A/B test did. */
-export async function variantStats(id: string) {
+export const variantStats = async (id: string) =>
+	(await testStats(id)).map(({ last_out, ...counts }) => counts);
+
+/** The same, with when its last email went out (ms): `now` while any still waits. */
+async function testStats(id: string, now = Date.now()) {
 	const e = schema.emails;
 	const rows = await db
 		.select({
@@ -780,8 +784,7 @@ export async function variantStats(id: string) {
 			opened: sql<number>`SUM(CASE WHEN ${e.opened_at} IS NOT NULL THEN 1 ELSE 0 END)`,
 			clicked: sql<number>`SUM(CASE WHEN ${e.clicked_at} IS NOT NULL THEN 1 ELSE 0 END)`,
 			total: sql<number>`COUNT(*)`,
-			waiting: sql<number>`SUM(CASE WHEN ${e.sent_at} IS NULL AND ${e.status} IN ('queued', 'scheduled', 'sending') THEN 1 ELSE 0 END)`,
-			last_sent: sql<string | null>`MAX(${e.sent_at})`,
+			last_out: sql<string>`COALESCE(MAX(CASE WHEN ${e.sent_at} IS NULL AND ${e.status} IN ('queued', 'scheduled', 'sending') THEN ${iso(now)} ELSE ${e.sent_at} END), '')`,
 		})
 		.from(e)
 		.where(and(eq(e.broadcast_id, id), sql`${e.variant} IS NOT NULL`))
@@ -792,8 +795,7 @@ export async function variantStats(id: string) {
 		sent: Number(r.sent),
 		opened: Number(r.opened),
 		clicked: Number(r.clicked),
-		waiting: Number(r.waiting),
-		last_sent: r.last_sent ? Date.parse(r.last_sent) : 0,
+		last_out: r.last_out ? Date.parse(r.last_out) : 0,
 	}));
 }
 
@@ -807,10 +809,9 @@ async function decideTests(now: number) {
 	for (const x of due) {
 		const ab = x.ab_test;
 		if (!ab) continue;
-		const stats = await variantStats(x.id);
+		const stats = await testStats(x.id, now);
 		// The wait counts from the test's last email out: a paused or warming-up domain holds them.
-		const wait = ab.wait_minutes * 60_000;
-		const ends = Math.max(0, ...stats.map((s) => (s.waiting ? now : s.last_sent) + wait));
+		const ends = Math.max(0, ...stats.map((s) => s.last_out)) + ab.wait_minutes * 60_000;
 		// Only a version that went out can win.
 		const rate = (s: (typeof stats)[number]) =>
 			(ab.metric === "clicks" ? s.clicked : s.opened) / s.sent;

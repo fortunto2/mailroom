@@ -86,6 +86,15 @@ describe("A/B tests", () => {
 		expect(stats.find((s) => s.variant === 1)?.opened).toBe(
 			test.filter((e) => e.variant === 1).length,
 		);
+		// The API's and the dashboard's answer: counts only.
+		for (const s of stats)
+			expect(Object.keys(s).sort()).toEqual([
+				"clicked",
+				"opened",
+				"sent",
+				"total",
+				"variant",
+			]);
 	});
 
 	it("waits for the test to go out, then picks among the versions that did", async () => {
