@@ -689,17 +689,17 @@ export const retryDelayMs = (attempt: number) => Math.min(60 * 60_000, 30_000 * 
 export const CREDENTIALS_WAIT_MS = 3 * 86_400_000;
 export const CREDENTIALS_RETRY_MS = 10 * 60_000;
 
+type EmailRow = typeof schema.emails.$inferSelect;
+
 /** After SES refused an email: retry later (transient) or failed for good. */
 export async function markRefused(
-	row: Pick<typeof schema.emails.$inferSelect, "id" | "organization_id" | "attempts"> & {
-		created_at?: string;
-	},
+	row: Pick<EmailRow, "id" | "organization_id" | "attempts"> & Partial<EmailRow>,
 	error: unknown,
 	now = Date.now(),
 ): Promise<"retry" | "failed"> {
 	const e = schema.emails;
 	const transient = !(error instanceof SesError) || error.transient;
-	const message = error instanceof Error ? error.message : String(error);
+	const message = (await import("./transports")).refusal(row.error, error);
 	// The account's keys don't work: the email waits (attempts untouched) until they do, up to
 	// CREDENTIALS_WAIT_MS, and the admins hear of it once (aws-health.ts).
 	if (
