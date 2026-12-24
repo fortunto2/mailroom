@@ -1,3 +1,4 @@
+import { env } from "cloudflare:test";
 import { and, eq, sql } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { localSpan, zonedInstant } from "@/lib/zoned";
@@ -9,7 +10,7 @@ import {
 	sendBroadcast,
 	variantStats,
 } from "@/server/broadcasts";
-import { createSegment, upsertContact } from "@/server/contacts";
+import { createProperty, createSegment, upsertContact } from "@/server/contacts";
 import { db, schema } from "@/server/db";
 import { learnTimezone } from "@/server/tracking";
 import { fakeOutside, seedOrg } from "./helpers";
@@ -39,6 +40,31 @@ async function setUp(n: number) {
 
 const emailsOf = (id: string) =>
 	db.select().from(schema.emails).where(eq(schema.emails.broadcast_id, id));
+
+/**
+ * Runs `then` as the second contact's subject is filled in (their survey link is signed), once.
+ * By contact, not by count: a run may still be signing another test's emails.
+ */
+async function atSecondContact(brand: string, then: () => Promise<unknown>) {
+	const ct = schema.contacts;
+	const rows = await db
+		.select({ id: ct.id })
+		.from(ct)
+		.where(eq(ct.organization_id, brand))
+		.orderBy(ct.id);
+	const link = `survey:${rows[1]?.id}`;
+	const sign = crypto.subtle.sign.bind(crypto.subtle);
+	let done = false;
+	return vi.spyOn(crypto.subtle, "sign").mockImplementation((async (
+		...a: Parameters<typeof sign>
+	) => {
+		if (!done && new TextDecoder().decode(a[2]) === link) {
+			done = true;
+			await then();
+		}
+		return sign(...a);
+	}) as typeof crypto.subtle.sign);
+}
 
 const broadcast = (id: string) =>
 	db.select().from(schema.broadcasts).where(eq(schema.broadcasts.id, id)).get();
@@ -160,15 +186,9 @@ describe("a chunk that fails", () => {
 			.set({ subject: "Hi {{{EMAIL}}}" })
 			.where(eq(schema.broadcasts.id, b.id));
 		await sendBroadcast(org.id, b.id, null, t0);
-		// The second contact's values fail (their survey link is signed).
-		const sign = crypto.subtle.sign.bind(crypto.subtle);
-		let calls = 0;
-		const spy = vi
-			.spyOn(crypto.subtle, "sign")
-			.mockImplementation(((...a: Parameters<typeof sign>) =>
-				++calls === 2
-					? Promise.reject(new Error("worker stopped"))
-					: sign(...a)) as typeof crypto.subtle.sign);
+		const spy = await atSecondContact(org.id, () =>
+			Promise.reject(new Error("worker stopped")),
+		);
 		const queued = await runBroadcasts(t0, b.id).catch(() => "threw");
 		spy.mockRestore();
 		expect(await emailsOf(b.id)).toHaveLength(0);
@@ -202,6 +222,71 @@ describe("a chunk that fails", () => {
 	});
 });
 
+describe("personal subjects", () => {
+	const t0 = Date.parse("2026-11-10T12:00:00Z");
+	const setSubject = (id: string, subject: string) =>
+		db.update(schema.broadcasts).set({ subject }).where(eq(schema.broadcasts.id, id));
+
+	it("reads the brand's properties once, not once per contact", async () => {
+		const { org, b } = await setUp(12);
+		await setSubject(b.id, "Hi {{{EMAIL}}}");
+		// Years ahead: nothing is due, so the Dispatcher's own reads don't mix in.
+		const later = Date.parse("2036-11-10T12:00:00Z");
+		await sendBroadcast(org.id, b.id, null, later);
+		// Only this brand's: a run may still be sending another test's emails.
+		let reads = 0;
+		const prepare = env.DB.prepare.bind(env.DB);
+		const spy = vi.spyOn(env.DB, "prepare").mockImplementation((query) => {
+			const statement = prepare(query);
+			if (!/from "contact_properties"/.test(query)) return statement;
+			const bind = statement.bind.bind(statement);
+			statement.bind = (...values) => {
+				if (values.includes(org.id)) reads++;
+				return bind(...values);
+			};
+			return statement;
+		});
+		const queued = await runBroadcasts(later, b.id);
+		spy.mockRestore();
+		expect(queued).toBe(12);
+		expect(reads).toBe(1);
+	});
+
+	it("too long for one statement go out over several runs, each contact once", async () => {
+		const { org, b } = await setUp(5);
+		await createProperty(org.id, { key: "bio", type: "string" });
+		// 5 × 39,000 characters of three bytes: 585 KB a contact, so three fit in a statement.
+		await db
+			.update(schema.contacts)
+			.set({ properties: { bio: "€".repeat(39_000) } })
+			.where(eq(schema.contacts.organization_id, org.id));
+		await setSubject(b.id, "{{{contact.bio}}}".repeat(5));
+		await sendBroadcast(org.id, b.id, null, t0);
+		const runs: number[] = [];
+		for (let i = 0; i < 6 && (await broadcast(b.id))?.status !== "sent"; i++)
+			runs.push(await runBroadcasts(t0 + i * 60_000, b.id));
+		expect(runs).toEqual([3, 2]);
+		expect((await emailsOf(b.id)).map((e) => e.to[0]).sort()).toEqual(
+			[0, 1, 2, 3, 4].map((i) => `c00${i}@guest.test`),
+		);
+		expect(await broadcast(b.id)).toMatchObject({ status: "sent", queued: 5, error: null });
+	});
+
+	it("longer than a statement takes on its own is cut, and holds nobody up", async () => {
+		const { org, b } = await setUp(2);
+		await createProperty(org.id, { key: "bio", type: "string" });
+		await db
+			.update(schema.contacts)
+			.set({ properties: { bio: "€".repeat(100_000) } })
+			.where(eq(schema.contacts.email, "c000@guest.test"));
+		await setSubject(b.id, `Hi${"{{{contact.bio}}}".repeat(8)}`);
+		await sendBroadcast(org.id, b.id, null, t0);
+		expect(await runBroadcasts(t0, b.id)).toBe(2);
+		const subjects = (await emailsOf(b.id)).map((e) => e.subject.length).sort((p, q) => p - q);
+		expect(subjects).toEqual([2, 998]);
+	});
+});
+
 describe("a reschedule while its first chunk is being prepared", () => {
 	it("wins: nothing goes out until the new time, and then as asked", async () => {
 		const { org, b } = await setUp(3);
@@ -212,21 +297,14 @@ describe("a reschedule while its first chunk is being prepared", () => {
 			.set({ subject: "Hi {{{EMAIL}}}" })
 			.where(eq(schema.broadcasts.id, b.id));
 		await sendBroadcast(org.id, b.id, null, t0);
-		// It's moved while the second contact's subject is filled in (their survey link is signed).
-		const sign = crypto.subtle.sign.bind(crypto.subtle);
-		let calls = 0;
+		// It's moved while the second contact's subject is filled in.
 		let moved: string | null | undefined;
-		const spy = vi.spyOn(crypto.subtle, "sign").mockImplementation((async (
-			...a: Parameters<typeof sign>
-		) => {
-			if (++calls === 2)
-				moved = (
-					await sendBroadcast(org.id, b.id, later, t0 + 1000, {
-						ab_test: { subjects: ["B {{{EMAIL}}}"], size: 50 },
-					})
-				).scheduled_at;
-			return sign(...a);
-		}) as typeof crypto.subtle.sign);
+		const spy = await atSecondContact(org.id, async () => {
+			const x = await sendBroadcast(org.id, b.id, later, t0 + 1000, {
+				ab_test: { subjects: ["B {{{EMAIL}}}"], size: 50 },
+			});
+			moved = x.scheduled_at;
+		});
 		const queued = await runBroadcasts(t0, b.id);
 		spy.mockRestore();
 		expect(moved).toBe(later);

@@ -2,17 +2,19 @@ import { and, asc, desc, eq, gt, inArray, notExists, sql } from "drizzle-orm";
 import { z } from "zod";
 import { hasBlockConditions, parseDoc, renderEmail } from "../lib/email-doc";
 import { fill, fillOnly, htmlToText } from "../lib/template-fill";
+import { fnv } from "../lib/utils";
 import { LOCAL, localSpan, validZone, zonedInstant } from "../lib/zoned";
 import { bareAddress } from "./aws/mime";
 import {
 	ALL_BROADCASTS_GROUP,
 	type Contact,
 	contactValues,
+	listProperties,
 	segmentOf,
 	topicGroup,
 	topicOf,
 } from "./contacts";
-import { batch, chunk, db, raw, schema } from "./db";
+import { batch, db, raw, schema } from "./db";
 import { timezone } from "./env";
 import { ApiError, notFound, validation } from "./errors";
 import { domainFor, orgContext } from "./org";
@@ -31,10 +33,9 @@ import { iso } from "./time";
  */
 
 const CHUNK = 1000;
-/** A chunk whose subject has variables: each contact's values are a query (D1 runs 1,000 per invocation). */
-const PERSONAL_CHUNK = 500;
-/** Emails a statement inserts: they go in as one JSON parameter (D1 takes up to 2 MB). */
-const PER_INSERT = 250;
+/** A chunk's emails go in as one JSON parameter: D1 takes up to 2 MB. */
+const CHUNK_BYTES = 1_800_000;
+const MAX_FILLED = 200_000;
 
 export type Broadcast = typeof schema.broadcasts.$inferSelect;
 const b = schema.broadcasts;
@@ -685,47 +686,54 @@ async function queueChunk(x: Broadcast, now: number) {
 	}
 	const ab = x.ab_test;
 	const subjects = [x.subject, ...(ab?.subjects ?? [])];
-	const limit = subjects.some(hasVariables) ? PERSONAL_CHUNK : CHUNK;
-	const page = await nextRecipients(x, limit);
+	const page = await nextRecipients(x, CHUNK);
 	// An A/B test goes first to its share of the segment; the rest wait for the winner.
 	const testing = !!ab && ab.winner === null;
 	const contacts = ab
 		? page.filter((c) => fnv(`${x.id}:${c.id}`) % 100 < ab.size === testing)
 		: page;
-	const done = page.length < limit;
-	// The test's emails carry their version; the rest all get the winner's subject.
-	const variants = contacts.map((c) =>
-		testing ? fnv(`${c.id}:${x.id}:v`) % subjects.length : null,
-	);
-	const values = await subjectsFor(
-		x,
-		contacts,
-		variants.map((v) => subjects[v ?? ab?.winner ?? 0] ?? x.subject),
-	);
 	const fallbackZone = timezone();
 	const sendAt = (c: Contact) => {
 		if (!x.local_time) return iso(now);
 		const at = zonedInstant(x.local_time, validZone(c.timezone) ? c.timezone : fallbackZone);
 		return iso(Number.isNaN(at) ? now : Math.max(now, at));
 	};
-	const rows = contacts.map((c, i) => ({
-		id: crypto.randomUUID(),
-		to: c.email,
-		recipient: c.email.toLowerCase(),
-		subject: values[i],
-		send_at: sendAt(c),
-		variant: variants[i],
-	}));
+	const props = subjects.some(hasVariables) ? await listProperties(x.organization_id) : [];
+	const rows: string[] = [];
+	let left = CHUNK_BYTES;
+	for (const c of contacts) {
+		// The test's emails carry their version; the rest all get the winner's subject.
+		const variant = testing ? fnv(`${c.id}:${x.id}:v`) % subjects.length : null;
+		const subject = subjects[variant ?? ab?.winner ?? 0] ?? x.subject;
+		const filled = hasVariables(subject)
+			? fill(subject, await contactValues(x.organization_id, c, props))
+			: subject;
+		const row = {
+			id: crypto.randomUUID(),
+			to: c.email,
+			recipient: c.email.toLowerCase(),
+			// A runaway value (imports take any length): no longer than a subject can be written.
+			subject: filled.length > MAX_FILLED ? filled.slice(0, 998) : filled,
+			send_at: sendAt(c),
+			variant,
+		};
+		const json = JSON.stringify(row);
+		left -= Buffer.byteLength(json) + 1;
+		if (rows.length && left < 0) break;
+		rows.push(json);
+	}
+	// Long subjects can fill a chunk early: the next run goes on after the last contact in it.
+	const full = rows.length < contacts.length;
+	const last = full ? contacts[rows.length - 1] : page.at(-1);
+	const done = !full && page.length < CHUNK;
 	const group = x.topic_id ? topicGroup(x.topic_id) : ALL_BROADCASTS_GROUP;
 	const results = await batch([
-		...chunk(rows, PER_INSERT).map((r) =>
-			raw(INSERT_EMAILS, JSON.stringify(r), iso(now), group, x.id, x.cursor, x.updated_at),
-		),
+		raw(INSERT_EMAILS, `[${rows.join()}]`, iso(now), group, x.id, x.cursor, x.updated_at),
 		db
 			.update(b)
 			.set({
-				cursor: page.at(-1)?.id ?? x.cursor,
-				queued: sql`${b.queued} + ${contacts.length}`,
+				cursor: last?.id ?? x.cursor,
+				queued: sql`${b.queued} + ${rows.length}`,
 				status: done ? (testing ? "testing" : "sent") : "sending",
 				test_ends_at:
 					done && testing && ab ? iso(now + ab.wait_minutes * 60_000) : x.test_ends_at,
@@ -737,7 +745,7 @@ async function queueChunk(x: Broadcast, now: number) {
 			.where(stillAt(x))
 			.returning({ id: b.id }),
 	]);
-	return results.at(-1)?.results.length ? contacts.length : 0;
+	return results.at(-1)?.results.length ? rows.length : 0;
 }
 
 /** A chunk's emails, from JSON, if the broadcast is still where its run read it (as `stillAt`). */
@@ -750,25 +758,6 @@ FROM broadcasts AS b, json_each(?1) AS r
 WHERE b.id = ?4 AND b.cursor IS ?5 AND b.updated_at = ?6 AND b.status IN ('scheduled', 'sending')`;
 
 const hasVariables = (subject: string) => /\{\{\{/.test(subject);
-
-/** Each contact's subject (theirs, of an A/B test's versions), with their values in. */
-async function subjectsFor(x: Broadcast, contacts: Contact[], subjects: string[]) {
-	if (!subjects.some(hasVariables)) return subjects;
-	const out: string[] = [];
-	for (const [i, c] of contacts.entries())
-		out.push(fill(subjects[i] ?? x.subject, await contactValues(x.organization_id, c)));
-	return out;
-}
-
-/** FNV-1a: a stable number for a string (who's in a test, and which version they get). */
-function fnv(s: string) {
-	let h = 0x811c9dc5;
-	for (let i = 0; i < s.length; i++) {
-		h ^= s.charCodeAt(i);
-		h = Math.imul(h, 0x01000193) >>> 0;
-	}
-	return h;
-}
 
 /** How each version of a broadcast's A/B test did. */
 export const variantStats = async (id: string) =>
