@@ -1,8 +1,10 @@
-import { and, eq } from "drizzle-orm";
-import { beforeEach, describe, expect, it } from "vitest";
+import { env, runInDurableObject } from "cloudflare:test";
+import { and, eq, inArray } from "drizzle-orm";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { localSpan, zonedInstant } from "@/lib/zoned";
 import { broadcastReport } from "@/server/broadcast-report";
 import {
+	cancelBroadcast,
 	createBroadcast,
 	resendBroadcast,
 	runBroadcasts,
@@ -11,6 +13,7 @@ import {
 } from "@/server/broadcasts";
 import { createSegment, upsertContact } from "@/server/contacts";
 import { db, schema } from "@/server/db";
+import type { Dispatcher } from "@/server/dispatcher";
 import { learnTimezone } from "@/server/tracking";
 import { fakeOutside, seedOrg } from "./helpers";
 
@@ -19,7 +22,7 @@ beforeEach(async () => {
 });
 
 async function setUp(n: number) {
-	fakeOutside();
+	const aws = fakeOutside();
 	const org = await seedOrg();
 	const seg = await createSegment(org.id, { name: "All" });
 	for (let i = 0; i < n; i++)
@@ -34,7 +37,7 @@ async function setUp(n: number) {
 		subject: "Subject A",
 		html: "<p>Hi</p>",
 	});
-	return { org, seg, b };
+	return { aws, org, seg, b };
 }
 
 const emailsOf = (id: string) =>
@@ -238,5 +241,55 @@ describe("broadcast reports", () => {
 			["12", 0],
 		]);
 		expect(r.apps.map((a) => a.name).sort()).toEqual(["Apple Mail (iPhone)", "Gmail"]);
+	});
+});
+
+describe("a queued broadcast on its way out", () => {
+	const dispatch = () =>
+		runInDurableObject(env.DISPATCHER.get(env.DISPATCHER.idFromName("dispatcher")), (o) =>
+			(o as Dispatcher).alarm(),
+		);
+
+	/** Queued for a local time days away: nothing goes until `makeDue`. */
+	async function setUpQueued(n: number) {
+		const s = await setUp(n);
+		const local_time = new Date(Date.now() + 3 * 86_400_000).toISOString().slice(0, 16);
+		const x = await sendBroadcast(s.org.id, s.b.id, null, Date.now(), { local_time });
+		expect(await runBroadcasts(Date.parse(x.scheduled_at as string), x.id)).toBe(n);
+		return s;
+	}
+
+	/** Who this organization's emails went to (a run may still be sending another test's). */
+	const sentBy = (s: Awaited<ReturnType<typeof setUp>>) =>
+		s.aws.sends
+			.filter((x) => String(x.body.FromEmailAddress).includes(s.org.domain))
+			.map((x) => (x.body.Destination as { ToAddresses: string[] }).ToAddresses[0]);
+
+	/** The local time has come for these contacts (at once, so one run claims them all). */
+	const makeDue = (...contacts: number[]) =>
+		db
+			.update(schema.emails)
+			.set({ send_at: new Date(Date.now() - 1000).toISOString() })
+			.where(
+				inArray(
+					schema.emails.recipient,
+					contacts.map((i) => `c00${i}@guest.test`),
+				),
+			);
+
+	it("stops at a cancel that comes while the run that claimed it is sending", async () => {
+		const s = await setUpQueued(4);
+		// Three are claimed together; the fourth still waits for its time.
+		await makeDue(0, 1, 2);
+		const outside = vi.mocked(fetch).getMockImplementation() as typeof fetch;
+		vi.mocked(fetch).mockImplementation(async (...a) => {
+			const res = await outside(...a);
+			if (sentBy(s).length === 1) await cancelBroadcast(s.org.id, s.b.id);
+			return res;
+		});
+		await dispatch();
+		expect(sentBy(s)).toHaveLength(1);
+		const statuses = (await emailsOf(s.b.id)).map((e) => e.status).sort();
+		expect(statuses).toEqual(["canceled", "canceled", "canceled", "sent"]);
 	});
 });

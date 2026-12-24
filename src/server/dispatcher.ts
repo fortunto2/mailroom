@@ -102,13 +102,15 @@ export class Dispatcher extends DurableObject {
 					bodies.get(row.id) ??
 					(fromBroadcast && { content: fromBroadcast, attachments: [] });
 				if (!stored) throw new Error("The email's content is gone (past its retention)");
-				const messageId = await deliver(ctx, row, stored.content, {
-					gate: async (brandId) => {
-						const pace = await paceFor(brandId);
-						const wait = await this.reserve(pace.key, pace.perSecond);
-						if (wait > 0) await sleep(wait);
-					},
-				});
+				const pace = await paceFor(ctx.id);
+				const wait = await this.reserve(pace.key, pace.perSecond);
+				if (wait > 0) await sleep(wait);
+				// Canceled while this run sent the ones before it or waited its turn: it doesn't go.
+				if ((await stoppedBroadcasts([row])).size) {
+					await cancelClaimed(row.id, Date.now());
+					continue;
+				}
+				const messageId = await deliver(ctx, row, stored.content);
 				await markSent(row.id, messageId);
 				if (warmupKey) {
 					const c = warmupCounts.get(warmupKey);
