@@ -203,6 +203,14 @@ describe("API", () => {
 		expect(fromOther.status).toBe(403);
 	});
 
+	it("refuses a key at once when another Worker revoked it", async () => {
+		const org = await orgWithKey();
+		expect((await call(org.token, "GET", "/emails")).status).toBe(200);
+		// The other Worker's delete reaches the database, not this one's memory.
+		await db.delete(schema.apiKeys).where(eq(schema.apiKeys.organization_id, org.id));
+		expect((await call(org.token, "GET", "/emails")).status).toBe(401);
+	});
+
 	it("limits a sending key to sending", async () => {
 		fakeOutside();
 		const org = await orgWithKey("sending");

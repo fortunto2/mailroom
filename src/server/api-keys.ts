@@ -27,13 +27,15 @@ export interface KeyAuth {
 	brandId?: string;
 }
 
-const cache = new Map<string, { value: KeyAuth | null; until: number }>();
+/**
+ * Hashes that are no key, until when. A valid key is read from D1 on every request: one revoked
+ * through another Worker must stop here too, and this memory can't be told.
+ */
+const unknown = new Map<string, number>();
 const TTL_MS = 60_000;
 /** last_used_at is written at most this often per key. */
 const TOUCH_MS = 60 * 60_000;
 const touched = new Map<string, number>();
-
-export const forgetKey = (hash?: string) => (hash ? cache.delete(hash) : cache.clear());
 
 /** The key a request carries (Authorization: Bearer mr_…), or null. */
 export async function authenticate(
@@ -43,33 +45,25 @@ export async function authenticate(
 	const key = /^Bearer\s+(mr_[A-Za-z0-9]{20,})\s*$/.exec(header ?? "")?.[1];
 	if (!key) return null;
 	const hash = await sha256Hex(key);
-	const hit = cache.get(hash);
-	let auth: KeyAuth | null;
-	if (hit && hit.until > now) auth = hit.value;
-	else {
-		const row = await db
-			.select()
-			.from(schema.apiKeys)
-			.where(eq(schema.apiKeys.hash, hash))
-			.get();
-		auth = row
-			? {
-					id: row.id,
-					organizationId: row.organization_id,
-					permission: row.permission === "sending" ? "sending" : "full",
-					domainId: row.domain_id,
-				}
-			: null;
-		cache.set(hash, { value: auth, until: now + TTL_MS });
+	if ((unknown.get(hash) ?? 0) > now) return null;
+	const row = await db.select().from(schema.apiKeys).where(eq(schema.apiKeys.hash, hash)).get();
+	if (!row) {
+		unknown.set(hash, now + TTL_MS);
+		return null;
 	}
-	if (auth && (touched.get(auth.id) ?? 0) < now - TOUCH_MS) {
-		touched.set(auth.id, now);
+	if ((touched.get(row.id) ?? 0) < now - TOUCH_MS) {
+		touched.set(row.id, now);
 		await db
 			.update(schema.apiKeys)
 			.set({ last_used_at: iso(now) })
-			.where(eq(schema.apiKeys.id, auth.id));
+			.where(eq(schema.apiKeys.id, row.id));
 	}
-	return auth;
+	return {
+		id: row.id,
+		organizationId: row.organization_id,
+		permission: row.permission === "sending" ? "sending" : "full",
+		domainId: row.domain_id,
+	};
 }
 
 export async function createKey(o: {
@@ -99,7 +93,6 @@ export async function deleteKey(organizationId: string, id: string) {
 	const [row] = await db
 		.delete(schema.apiKeys)
 		.where(and(eq(schema.apiKeys.id, id), eq(schema.apiKeys.organization_id, organizationId)))
-		.returning({ hash: schema.apiKeys.hash });
-	if (row) forgetKey(row.hash);
+		.returning({ id: schema.apiKeys.id });
 	return !!row;
 }
