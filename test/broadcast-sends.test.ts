@@ -1,5 +1,5 @@
-import { and, eq } from "drizzle-orm";
-import { beforeEach, describe, expect, it } from "vitest";
+import { and, eq, sql } from "drizzle-orm";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { localSpan, zonedInstant } from "@/lib/zoned";
 import { broadcastReport } from "@/server/broadcast-report";
 import {
@@ -96,6 +96,67 @@ describe("A/B tests", () => {
 				local_time: "2030-01-01T09:00",
 			}),
 		).rejects.toThrow(/local time/);
+	});
+});
+
+describe("a chunk that fails", () => {
+	const t0 = Date.parse("2026-11-10T12:00:00Z");
+	/** Every contact got exactly one email, with their own subject. */
+	const expectAll = async (id: string, n: number) => {
+		const emails = await emailsOf(id);
+		expect(emails.map((e) => e.to[0]).sort()).toEqual(
+			Array.from({ length: n }, (_, i) => `c${String(i).padStart(3, "0")}@guest.test`),
+		);
+		for (const e of emails) expect(e.subject).toBe(`Hi ${e.to[0]}`);
+		expect(await broadcast(id)).toMatchObject({ status: "sent", queued: n, error: null });
+	};
+
+	it("while filling in the subjects skips nobody: the next run queues them all", async () => {
+		const { org, b } = await setUp(3);
+		await db
+			.update(schema.broadcasts)
+			.set({ subject: "Hi {{{EMAIL}}}" })
+			.where(eq(schema.broadcasts.id, b.id));
+		await sendBroadcast(org.id, b.id, null, t0);
+		// The second contact's values fail (their survey link is signed).
+		const sign = crypto.subtle.sign.bind(crypto.subtle);
+		let calls = 0;
+		const spy = vi
+			.spyOn(crypto.subtle, "sign")
+			.mockImplementation(((...a: Parameters<typeof sign>) =>
+				++calls === 2
+					? Promise.reject(new Error("worker stopped"))
+					: sign(...a)) as typeof crypto.subtle.sign);
+		const queued = await runBroadcasts(t0, b.id).catch(() => "threw");
+		spy.mockRestore();
+		expect(await emailsOf(b.id)).toHaveLength(0);
+		expect(await broadcast(b.id)).toMatchObject({ cursor: null, queued: 0 });
+		expect(queued).toBe(0);
+		expect((await broadcast(b.id))?.error).toMatch(/worker stopped/);
+		expect(await runBroadcasts(t0 + 60_000)).toBe(3);
+		await expectAll(b.id, 3);
+	});
+
+	it("while its emails go in leaves none behind, and two runs at once queue it once", async () => {
+		const { org, b } = await setUp(3);
+		await db
+			.update(schema.broadcasts)
+			.set({ subject: "Hi {{{EMAIL}}}" })
+			.where(eq(schema.broadcasts.id, b.id));
+		await sendBroadcast(org.id, b.id, null, t0);
+		await db.run(
+			sql`CREATE TRIGGER refuse BEFORE UPDATE OF cursor ON broadcasts BEGIN SELECT RAISE(ABORT, 'refused'); END`,
+		);
+		try {
+			expect(await runBroadcasts(t0, b.id)).toBe(0);
+		} finally {
+			await db.run(sql`DROP TRIGGER refuse`);
+		}
+		expect(await emailsOf(b.id)).toHaveLength(0);
+		expect(await broadcast(b.id)).toMatchObject({ cursor: null, queued: 0 });
+		const both = await Promise.all([runBroadcasts(t0, b.id), runBroadcasts(t0, b.id)]);
+		expect(both.sort()).toEqual([0, 3]);
+		await expectAll(b.id, 3);
 	});
 });
 
