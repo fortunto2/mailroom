@@ -150,11 +150,20 @@ describe("sign-in emails", () => {
 			},
 		};
 		await applySesEvent(event as never, `ev-${uid()}`);
-		const kept = await db
-			.select()
-			.from(schema.emails)
-			.where(eq(schema.emails.organization_id, org.id));
-		expect(kept).toHaveLength(0);
+		const recorded = () =>
+			db.select().from(schema.emails).where(eq(schema.emails.organization_id, org.id));
+		expect(await recorded()).toHaveLength(0);
+		// The tag made up by someone sending over SMTP, or copied to another recipient, hides nothing.
+		const { tags: real, ...mail } = event.mail;
+		for (const forged of [
+			{ ...mail, tags: { ...real, mailroom_secret: ["1"] } },
+			{ ...mail, tags: real, destination: ["ana@cliente.test"] },
+		])
+			await applySesEvent(
+				{ ...event, mail: { ...forged, messageId: `0100-${uid()}` } } as never,
+				`ev-${uid()}`,
+			);
+		expect(await recorded()).toHaveLength(2);
 	});
 
 	it("go through the provider of who owns the domain, unrecorded too", async () => {
