@@ -3,10 +3,13 @@ import { eq } from "drizzle-orm";
 import { bareAddress, buildMime, encodeAddress, utf8Base64 } from "./aws/mime";
 import { sendRaw } from "./aws/ses";
 import { db, schema } from "./db";
-import { aws, awsConfigured, cfg } from "./env";
+import { aws, awsConfigured, cfg, isAdminEmail } from "./env";
 import { orgContext, tenantSends } from "./org";
 import { awsFor } from "./org-aws";
 import { createEmails } from "./send";
+
+/** On a `secret` email sent through SES: its events aren't any organization's. */
+export const SECRET_TAG = "mailroom_secret";
 
 /**
  * The platform's own emails (sign-in codes, invitations, alerts). They go first through
@@ -14,7 +17,8 @@ import { createEmails } from "./send";
  * SES or on any organization's tenant. If that's not set up or refuses, they go through SES from
  * SYSTEM_FROM_SES: when that address's domain belongs to an organization, like any other email of
  * it (its tenant, its logs), unless SES has paused that tenant; otherwise straight to SES. Without
- * either they're printed to the console in local development, and only counted as unsent elsewhere.
+ * either they're printed to the console: all of them in local development, only an admin's sign-in
+ * code or link in a deployment (its first sign-in has nothing else), which says the rest weren't sent.
  * A `secret` one (a sign-in code or link) never goes through an organization: its members read its
  * emails.
  */
@@ -28,8 +32,7 @@ export async function sendSystemEmail(m: {
 	if (await sendThroughCloudflare(m)) return;
 	const from = (cfg().SYSTEM_FROM_SES || cfg().SYSTEM_FROM)?.trim();
 	if (!from || !awsConfigured()) {
-		// The logs of a deployment aren't for codes or people's mail.
-		if (import.meta.env.PROD) {
+		if (import.meta.env.PROD && !(m.secret && isAdminEmail(m.to))) {
 			console.error("system-email: not sent, neither Cloudflare nor SES is set up for it");
 			return;
 		}
@@ -57,13 +60,15 @@ export async function sendSystemEmail(m: {
 		if (r?.error) throw r.error;
 		return;
 	}
-	// Without the organization's configuration set, whose events would put it in its emails.
 	await sendRaw(owner && m.secret ? await awsFor(owner.organization_id) : aws(), {
 		raw: utf8Base64(
 			buildMime({ from, to: [m.to], subject: m.subject, text: m.text, html: m.html }),
 		),
 		from: encodeAddress(from),
 		to: [m.to],
+		// SES uses the domain's own configuration set when none is named, and its events would
+		// record it among the organization's emails (events.ts, emailOf).
+		...(m.secret ? { tags: [{ name: SECRET_TAG, value: "1" }] } : {}),
 	});
 }
 

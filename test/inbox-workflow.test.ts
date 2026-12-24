@@ -39,6 +39,7 @@ import {
 	setMarketingRules,
 } from "@/server/marketing-rules";
 import { setSetting } from "@/server/settings";
+import { saveAlertChannel } from "@/server/team-alerts";
 import { iso } from "@/server/time";
 import { fakeOutside, seedOrg, uid, useTopic } from "./helpers";
 
@@ -504,6 +505,54 @@ describe("triage", () => {
 		)[0];
 		expect(rule?.matched).toBe(1);
 		void org;
+	});
+
+	it("dots the codes of a subject in what it tells the team's channel", async () => {
+		const { org, support } = await setUp();
+		await updateSettings(support, {
+			sla: {
+				enabled: true,
+				targets: { normal: { reply: 30, resolve: null } },
+				warn_minutes: 10,
+			},
+		});
+		await saveAlertChannel(org.id, {
+			name: "#support",
+			webhook_url: "https://hooks.slack.com/services/T000/B000/X",
+			events: ["sla.warning", "sla.breached", "note.mention"],
+		});
+		const to = [support.address];
+		const subject = "Your code is 493021, Ana";
+		await arrive(fakeAws(), mail({ to, id: `c-${uid()}@guest.test`, subject }), to);
+		const x = await firstConversation(support.id);
+		const bodies: string[] = [];
+		fakeOutside({
+			extra: (url, init) => {
+				if (url.host !== "hooks.slack.com") return;
+				bodies.push(String(init?.body));
+				return new Response("ok");
+			},
+		});
+		const due = Date.parse(x?.sla_first_due_at as string);
+		await checkSla(due - 60_000);
+		await checkSla(due + 60_000);
+		const leo = `user_${uid()}`;
+		await db.insert(schema.user).values({ id: leo, name: "Leo", email: `${leo}@x.test` });
+		await db.insert(schema.member).values({
+			id: `mem_${uid()}`,
+			organizationId: org.id,
+			userId: leo,
+			role: "admin",
+			createdAt: new Date(),
+		});
+		await addNote(person(org.id), x as never, { text: "Look", mentions: [`user:${leo}`] });
+		expect(bodies).toHaveLength(3);
+		for (const b of bodies) {
+			expect(b).toContain("Your code is ••••••, Ana");
+			expect(b).not.toContain("493021");
+		}
+		// The dates in them stay readable.
+		expect(bodies.join()).toContain(x?.sla_first_due_at as string);
 	});
 
 	it("keeps the SLA: due on arrival, breached when late, cleared by a reply", async () => {

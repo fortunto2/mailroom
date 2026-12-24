@@ -331,7 +331,7 @@ someone uses them. What you need:
 | [1. Amazon SES](#1-amazon-ses): production access, IAM user, access key | Keep. The policy only needs the `MailroomSes` and `MailroomEvents` statements; skip `MailroomInbound`, the `MailroomSmtp…` ones, `MailroomCosts` and step 5 |
 | [2. Cloudflare](#2-cloudflare) | Keep. R2 is optional (below) |
 | [3. First sign-in](#3-first-sign-in): **Set up events**, **Set up sending**, **Add domain**, **API keys** | Keep all four. **Set up events** is what turns *sent* into *delivered* or *bounced* and suppresses bad addresses, so SES doesn't pause your account over repeated bounces |
-| `SYSTEM_FROM` (step 3.6) | Optional. Without it, sign-in codes are in the Worker's logs; add a passkey once and you won't need them |
+| `SYSTEM_FROM` (step 3.6) | Optional. Without it, the sign-in codes of `ADMIN_EMAILS` are in the Worker's logs, and nobody else gets one; add a passkey once and you won't need them |
 | [Optional extras](#optional-extras), [Receiving](#receiving), `INBOUND_DOMAIN` | Skip |
 
 **Without R2.** The R2 bucket holds received emails, uploaded images and files, and the
@@ -495,8 +495,8 @@ replaced.
 ### 3. First sign-in
 
 1. Open your address and sign in with an `ADMIN_EMAILS` address. Until `SYSTEM_FROM` is set
-   (below), the sign-in code isn't emailed: find it in the Worker's logs (**Workers & Pages ›
-   mailroom › Logs**, or `bunx wrangler tail`). Add a passkey or password in **Account** so you
+   (below), that address's sign-in code isn't emailed: find it in the Worker's logs (**Workers &
+   Pages › mailroom › Logs**, or `bunx wrangler tail`). Nobody else's is printed there. Add a passkey or password in **Account** so you
    don't need codes again.
 2. **AWS account** page › **Set up events**: creates the SNS topic `mailroom-ses-events` and
    subscribes `https://<your address>/webhooks/ses` to it (confirmed automatically). From then on
@@ -553,7 +553,7 @@ sandbox, and they don't count against your bounce rate.
 | An email ends *bounced* or *soft bounced* | The email's page explains the bounce in plain words (with the receiving provider's message); **Recipients** shows that address's whole history | *Bounced* is permanent (no such mailbox), and the address is suppressed. *Soft bounced* is the server giving up for now (full, down); the address isn't suppressed. |
 | A brand's sending is paused | **Overview** shows its bounce and complaint rates against SES's lines; **Admin › Sending limits** shows which limit was hit | A list with bad addresses. Clean it, then resume from the brand's page. |
 | Emails stay *sent*, never *delivered* | **AWS account**: the events topic and its subscription | **Set up events** wasn't run, or `BETTER_AUTH_URL` doesn't match the address the Worker is really on. |
-| Sign-in codes never arrive | **Workers & Pages › mailroom › Logs** (the code is printed there) | `SYSTEM_FROM` isn't set yet, or its domain isn't onboarded in Cloudflare Email Sending. |
+| Sign-in codes never arrive | **Workers & Pages › mailroom › Logs** (an `ADMIN_EMAILS` address's code is printed there) | `SYSTEM_FROM` isn't set yet, or its domain isn't onboarded in Cloudflare Email Sending. |
 
 Every API request (body and answer, with secrets redacted) is in **Logs**, and every email's
 SES events are on its page.
