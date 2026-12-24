@@ -9,6 +9,7 @@ import { credentialsRefused, credentialsWorked } from "./aws-health";
 import { brandIds, brandIn } from "./brands";
 import { bump } from "./counters";
 import { batch, chunk, db, schema } from "./db";
+import { retrying } from "./db/retry";
 import type { AttachmentInfo, EmailStatus } from "./db/schema";
 import { ApiError, validation } from "./errors";
 import { firewallBlocks, getFirewall, RULE_LABEL } from "./firewall";
@@ -570,12 +571,7 @@ export async function deliver(
 		html: body.html,
 		text: body.text,
 		headers: body.headers,
-		attachments: body.attachments?.map((a) => ({
-			filename: a.filename,
-			content: a.content,
-			contentType: a.contentType,
-			contentId: a.contentId,
-		})),
+		attachments: body.attachments,
 	});
 	await o.gate?.(ctx.id);
 	// Optional pluggable transport (Resend / Postmark starter fallback) when enabled for this brand.
@@ -887,7 +883,11 @@ export async function createEmails(
 				{ ...p.content, attachments: p.files },
 				o,
 			);
-			await markSent(row.id, messageId, Date.now());
+			// SES has it: a database error now must not queue it again. Left as sending, SES's
+			// Send event moves it on, or the cron settles it (settleInterrupted).
+			await retrying(() => markSent(row.id, messageId)).catch((error) =>
+				console.error("send: sent, but not recorded", row.id, error),
+			);
 			results.push({ id: row.id, status: "sent" });
 		} catch (error) {
 			const outcome = await markRefused(

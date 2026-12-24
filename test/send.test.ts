@@ -1,5 +1,5 @@
 import { env, runInDurableObject } from "cloudflare:test";
-import { eq, inArray } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import { beforeEach, describe, expect, it } from "vitest";
 import { db, schema } from "@/server/db";
 import { claimDue, type Dispatcher } from "@/server/dispatcher";
@@ -279,6 +279,50 @@ describe("sending", () => {
 		expect(rejected?.status).toBe("failed");
 		expect(rejected?.error?.code).toBe("message_rejected");
 		expect(MAX_ATTEMPTS).toBeGreaterThan(1);
+	});
+
+	it("never sends again what SES took when the database couldn't record it", async () => {
+		const aws = fakeOutside();
+		const org = await seedOrg();
+		const input = (to: string) =>
+			parseSend({ from: `a@${org.domain}`, to, subject: "s", text: "t" });
+		const sentTo = (to: string) =>
+			aws.sends.filter((s) => JSON.stringify(s.body.Destination).includes(to)).length;
+		// D1 refuses SES's message id, and nothing else.
+		await db.run(
+			sql.raw(
+				"CREATE TRIGGER no_message_id BEFORE UPDATE OF message_id ON emails WHEN NEW.message_id IS NOT NULL BEGIN SELECT RAISE(ABORT, 'database down'); END",
+			),
+		);
+		let queued: string;
+		try {
+			const [now] = await createEmails(org.id, [input("now@cliente.test")]);
+			expect(now?.status).toBe("sent");
+			expect(await emailRow(now?.id as string)).toMatchObject({
+				status: "sending",
+				send_at: null,
+			});
+			const [later] = await createEmails(org.id, [input("later@cliente.test")], {
+				queue: true,
+			});
+			queued = later?.id as string;
+			await runInDurableObject(dispatcher(), (o: Dispatcher) => o.alarm());
+			expect(sentTo("later@cliente.test")).toBe(1);
+			expect((await emailRow(queued))?.status).toBe("sending");
+		} finally {
+			await db.run(sql.raw("DROP TRIGGER no_message_id"));
+		}
+		// Its claim runs out: the next run records it instead of sending it.
+		await db
+			.update(schema.emails)
+			.set({ locked_until: new Date(Date.now() - 1000).toISOString() })
+			.where(eq(schema.emails.id, queued));
+		await runInDurableObject(dispatcher(), (o: Dispatcher) => o.alarm());
+		const row = await emailRow(queued);
+		expect(row?.status).toBe("sent");
+		expect(row?.message_id).toMatch(/^0100-fake-/);
+		expect(sentTo("now@cliente.test")).toBe(1);
+		expect(sentTo("later@cliente.test")).toBe(1);
 	});
 
 	it("validates like Resend", () => {

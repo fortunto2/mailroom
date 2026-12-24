@@ -6,6 +6,7 @@ import { broadcastContent } from "./broadcasts";
 import { ALL_BROADCASTS_GROUP } from "./contacts";
 import { bump } from "./counters";
 import { batch, db, schema } from "./db";
+import { retrying } from "./db/retry";
 import { maxSendRate } from "./env";
 import { domainFor, orgContext } from "./org";
 import { paceFor } from "./org-aws";
@@ -30,6 +31,8 @@ import { emitEvent } from "./webhooks";
 const PER_RUN = 100;
 /** A claimed email not settled in this time was left by a run that died: claimable again. */
 const CLAIM_MS = 5 * 60_000;
+/** Storage keys of emails a provider took and D1 couldn't record: their message id, by email id. */
+const TAKEN = "taken:";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -55,6 +58,24 @@ export class Dispatcher extends DurableObject {
 			await this.ctx.storage.setAlarm(Date.now());
 	}
 
+	/**
+	 * Records an email its provider took. It never throws: an error here is the database's, not
+	 * the send's, and must not queue the email again. What D1 couldn't take is noted in this
+	 * object's own storage, and the run that next claims the email records it instead of sending.
+	 */
+	private async recordSent(emailId: string, messageId: string): Promise<boolean> {
+		try {
+			await retrying(() => markSent(emailId, messageId));
+			return true;
+		} catch (error) {
+			console.error("dispatcher: sent, but not recorded yet", emailId, error);
+			await this.ctx.storage
+				.put(TAKEN + emailId, messageId)
+				.catch((e) => console.error("dispatcher: sent email not noted", emailId, e));
+			return false;
+		}
+	}
+
 	async alarm(): Promise<void> {
 		const now = Date.now();
 		const claimed = await claimDue(now, PER_RUN);
@@ -63,6 +84,13 @@ export class Dispatcher extends DurableObject {
 		const warmupCounts = new Map<string, { sent: number; bounced: number }>();
 		for (const row of claimed) {
 			try {
+				// Its provider already took it, only D1 didn't hear of it: recorded, not sent again.
+				const taken = await this.ctx.storage.get<string>(TAKEN + row.id);
+				if (taken) {
+					if (await this.recordSent(row.id, taken))
+						await this.ctx.storage.delete(TAKEN + row.id);
+					continue;
+				}
 				// A broadcast canceled (or deleted) after this email was queued: it doesn't go.
 				if (row.broadcast_id && stopped.has(row.broadcast_id)) {
 					await cancelClaimed(row.id, now);
@@ -122,13 +150,13 @@ export class Dispatcher extends DurableObject {
 					continue;
 				}
 				const messageId = await deliver(ctx, row, stored.content);
-				await markSent(row.id, messageId);
+				const recorded = await this.recordSent(row.id, messageId);
 				if (warmupKey) {
 					const c = warmupCounts.get(warmupKey);
 					if (c) c.sent += 1;
 				}
 				// Attachments were only kept to send: the dashboard needs the rest.
-				if (stored.content.attachments?.length)
+				if (recorded && stored.content.attachments?.length)
 					await dropAttachments(row.id, stored.content);
 			} catch (error) {
 				const outcome = await markRefused(row, error, now);
