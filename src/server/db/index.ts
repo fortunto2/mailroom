@@ -8,7 +8,7 @@ const d1 = withRetry(() => env.DB as D1Database);
 export const db = drizzle(d1, { schema });
 export { schema };
 
-type Statement = { toSQL(): { sql: string; params: unknown[] } } | D1PreparedStatement;
+export type Statement = { toSQL(): { sql: string; params: unknown[] } } | D1PreparedStatement;
 
 /** A raw statement for `batch` (raw SQL drizzle can't put in its own batch). */
 export const raw = (query: string, ...params: unknown[]) => d1.prepare(query).bind(...params);

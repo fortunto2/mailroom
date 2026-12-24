@@ -7,6 +7,7 @@ import {
 	type LeafBlock,
 	newId,
 	parseDoc,
+	publicDoc,
 	renderEmail,
 } from "../lib/email-doc";
 import {
@@ -625,9 +626,9 @@ html,body{margin:0}body{background:var(--bg)}
 ${o.css ?? ""}</style></head><body class="mrw">${o.body}</body></html>`;
 }
 
-/** An issue's first picture (not its logo), for the archive's cards and link previews. */
+/** An issue's first public picture (not its logo), for the archive's cards and link previews. */
 export function firstImage(x: Pick<Broadcast, "design" | "html">) {
-	const doc = parseDoc(x.design);
+	const doc = publicDoc(parseDoc(x.design));
 	const walk = (blocks: Block[]): string | null => {
 		for (const bl of blocks) {
 			if (bl.type === "image" && bl.src) return bl.src;
@@ -640,15 +641,14 @@ export function firstImage(x: Pick<Broadcast, "design" | "html">) {
 		return null;
 	};
 	if (doc) return absolute(walk(doc.blocks));
-	const m = /<img\b[^>]*\ssrc\s*=\s*"(https?:\/\/[^"]+)"/i.exec(x.html ?? "");
-	return m?.[1] ?? null;
+	return /<img\b[^>]*\ssrc\s*=\s*"(https?:\/\/[^"]+)"/i.exec(x.html ?? "")?.[1] ?? null;
 }
 
 /** The issue's email as a web page: the email itself, with a bar to the archive and a sign-up. */
 async function issuePage(x: Broadcast, n: Newsletter | null) {
 	const values = await webValues(x, n);
-	// On the web the email's footer (why you got it, unsubscribe) has nothing to say.
-	const design = parseDoc(x.design);
+	// On the web the footer (why you got it, unsubscribe) and some contacts' blocks have no place.
+	const design = publicDoc(parseDoc(x.design));
 	const source = design
 		? renderEmail({ ...design, blocks: design.blocks.filter((bl) => bl.type !== "footer") })
 		: x.html || `<pre>${esc(x.text ?? "")}</pre>`;

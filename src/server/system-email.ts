@@ -1,10 +1,13 @@
 import { env } from "cloudflare:workers";
 import { eq } from "drizzle-orm";
 import { bareAddress, buildMime, encodeAddress, utf8Base64 } from "./aws/mime";
-import { sendRaw } from "./aws/ses";
+import { NoAnswerError, SesError, sendRaw } from "./aws/ses";
 import { db, schema } from "./db";
-import { aws, awsConfigured, cfg } from "./env";
+import { aws, awsConfigured, cfg, isAdminEmail } from "./env";
+import { isFinal } from "./errors";
+import { SECRET_TAG, secretMark } from "./events";
 import { orgContext, tenantSends } from "./org";
+import { awsFor } from "./org-aws";
 import { createEmails } from "./send";
 
 /**
@@ -13,17 +16,25 @@ import { createEmails } from "./send";
  * SES or on any organization's tenant. If that's not set up or refuses, they go through SES from
  * SYSTEM_FROM_SES: when that address's domain belongs to an organization, like any other email of
  * it (its tenant, its logs), unless SES has paused that tenant; otherwise straight to SES. Without
- * either (local development) they're printed to the console.
+ * either they're printed to the console: all of them in local development, only an admin's sign-in
+ * code or link in a deployment (its first sign-in has nothing else), which says the rest weren't sent.
+ * A `secret` one (a sign-in code or link) never goes through an organization: its members read its
+ * emails.
  */
 export async function sendSystemEmail(m: {
 	to: string;
 	subject: string;
 	text: string;
 	html: string;
+	secret?: boolean;
 }) {
 	if (await sendThroughCloudflare(m)) return;
 	const from = (cfg().SYSTEM_FROM_SES || cfg().SYSTEM_FROM)?.trim();
 	if (!from || !awsConfigured()) {
+		if (import.meta.env.PROD && !(m.secret && isAdminEmail(m.to))) {
+			console.error("system-email: not sent, neither Cloudflare nor SES is set up for it");
+			return;
+		}
 		const safeText = m.text.replace(/([?&](?:token|code|secret)=)[^\s&]+/gi, "$1[REDACTED]");
 		console.log(`[email to ${m.to}] ${m.subject}\n${safeText}`);
 		return;
@@ -36,6 +47,7 @@ export async function sendSystemEmail(m: {
 	const owner = owners.find((d) => host === d.name || host.endsWith(`.${d.name}`));
 	if (
 		owner &&
+		!m.secret &&
 		(await orgContext(owner.organization_id)).ready &&
 		(await ownerSends(owner.organization_id))
 	) {
@@ -47,13 +59,50 @@ export async function sendSystemEmail(m: {
 		if (r?.error) throw r.error;
 		return;
 	}
-	await sendRaw(aws(), {
+	if (owner && m.secret) {
+		// The organization may send through Resend or Postmark, with SES still in its sandbox.
+		const { sendViaExternalTransport } = await import("./transports");
+		const letter = { from, to: [m.to], subject: m.subject, text: m.text, html: m.html };
+		const id = crypto.randomUUID();
+		if (await sendViaExternalTransport(owner.organization_id, letter, { id })) return;
+	}
+	await sendRaw(owner && m.secret ? await awsFor(owner.organization_id) : aws(), {
 		raw: utf8Base64(
 			buildMime({ from, to: [m.to], subject: m.subject, text: m.text, html: m.html }),
 		),
 		from: encodeAddress(from),
 		to: [m.to],
+		// SES uses the domain's own configuration set when none is named, and its events would
+		// record it among the organization's emails (events.ts, emailOf).
+		...(m.secret ? { tags: [{ name: SECRET_TAG, value: await secretMark(m.to) }] } : {}),
 	});
+}
+
+/**
+ * One email to several people. What fails for one doesn't stop the others, and tried again under
+ * the same key (within a day) it goes only to who it didn't reach: an address refused for good, or
+ * one whose provider never answered, isn't asked again. Throws if someone is still to be tried.
+ */
+export async function emailEach(
+	to: string[],
+	key: string,
+	m: { subject: string; text: string; html: string },
+) {
+	const { once } = await import("./inbox-workflow");
+	const { sha256Hex } = await import("./aws/sigv4");
+	let left: unknown;
+	for (const address of new Set(to.map((a) => a.trim().toLowerCase())))
+		await once("system-email", `${key}:${await sha256Hex(address)}`, key, async () => {
+			await sendSystemEmail({ ...m, to: address }).catch((error) => {
+				const refused = error instanceof SesError && !error.transient && !error.credentials;
+				if (!refused && !isFinal(error) && !(error instanceof NoAnswerError)) throw error;
+				console.error("system-email: not sent, and not tried again", key, error);
+			});
+			return { status: 200, body: null };
+		}).catch((error) => {
+			left = error ?? new Error("Not sent");
+		});
+	if (left) throw left;
 }
 
 interface CloudflareEmail {

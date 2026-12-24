@@ -119,6 +119,7 @@ function createAuth() {
 						subject: "Reset your Mailroom password",
 						html,
 						text,
+						secret: true,
 					}),
 				);
 			},
@@ -188,9 +189,10 @@ function createAuth() {
 					await background(
 						sendSystemEmail({
 							to: email,
-							subject: `${otp} is your Mailroom code`,
+							subject: "Your Mailroom sign-in code",
 							html,
 							text,
+							secret: true,
 						}),
 					);
 				},

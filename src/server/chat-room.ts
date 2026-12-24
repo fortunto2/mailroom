@@ -1,4 +1,5 @@
 import { DurableObject, env } from "cloudflare:workers";
+import { type Access, NO_ACCESS } from "../lib/permissions";
 import { isTransient } from "./db/retry";
 
 /**
@@ -24,18 +25,26 @@ interface Attached {
 	viewing?: string | null;
 	/** Which conversation this team member is actively typing a reply in. */
 	typingIn?: string | null;
-	/** A team member without emails:unmasked: runs of 4+ digits in text arrive as dots. */
+	/** A team member without emails:unmasked: runs of 4+ digits in text or a subject arrive as dots. */
 	masked?: boolean;
+	/** Whose access that is, "<organization>:<user>": it's asked again while the tab stays open. */
+	member?: string | null;
+	/** When it was last asked. */
+	checked?: number;
 }
+
+/** What the visitor types arrives in bursts: a team member's access isn't asked more often. */
+const RECHECK_MS = 10_000;
 
 const dots = (s: string) => s.replace(/\d{4,}/g, (m) => "•".repeat(m.length));
 
-/** The event as a masked member gets it: the message's and the typing preview's text dotted. */
+/** The event as a masked member gets it: messages, typing previews and subjects dotted. */
 function maskedEvent(event: unknown): unknown {
 	if (!event || typeof event !== "object") return event;
 	const e = event as Record<string, unknown>;
 	const out: Record<string, unknown> = { ...e };
 	if (typeof e.text === "string") out.text = dots(e.text);
+	if (typeof e.subject === "string") out.subject = dots(e.subject);
 	if (e.message && typeof e.message === "object") {
 		const m = { ...(e.message as Record<string, unknown>) };
 		if (typeof m.text === "string") m.text = dots(m.text);
@@ -78,6 +87,53 @@ export class ChatRoom extends DurableObject {
 					ws.send(dotted);
 				} else ws.send(data);
 			} catch {}
+		}
+	}
+
+	/** The team's events go in order, each after its access check. */
+	private team: Promise<void> = Promise.resolve();
+
+	private sendTeam(event: unknown, maxAge = 0) {
+		this.team = this.team
+			.then(() => this.recheck(maxAge))
+			.then(() => this.send(this.sockets("team"), event))
+			// One that fails doesn't hold up the events after it.
+			.catch((error) => console.error("chat room: team event not sent", error));
+		return this.team;
+	}
+
+	/**
+	 * Asks again what each connected team member may see: one who left the organization is
+	 * disconnected, one who can no longer see codes gets them dotted. If it can't be asked, dotted.
+	 */
+	private async recheck(maxAge: number) {
+		const now = Date.now();
+		const asked = new Map<string, Promise<Access | null>>();
+		for (const ws of this.sockets("team")) {
+			const me = ws.deserializeAttachment() as Attached | null;
+			// Connected before sockets said whose they are: the tab connects again, and says it.
+			if (!me?.member) {
+				ws.close(1012, "connect again");
+				continue;
+			}
+			if (now - (me.checked ?? 0) < maxAge) continue;
+			const [org = "", user = ""] = me.member.split(":");
+			const answer =
+				asked.get(me.member) ??
+				import("./access").then((m) => m.memberAccess(org, user)).catch(() => null);
+			asked.set(me.member, answer);
+			const access = await answer;
+			if (access === NO_ACCESS) {
+				ws.close(1008, "no longer a member");
+				continue;
+			}
+			// As it is now: they may have moved to another conversation meanwhile.
+			const latest = ws.deserializeAttachment() as Attached;
+			ws.serializeAttachment({
+				...latest,
+				masked: !access?.can("emails:unmasked"),
+				checked: access ? now : 0,
+			});
 		}
 	}
 
@@ -133,6 +189,8 @@ export class ChatRoom extends DurableObject {
 			viewing: null,
 			typingIn: null,
 			masked: role === "team" && request.headers.get("x-chat-masked") !== "0",
+			member: role === "team" ? request.headers.get("x-chat-member") : null,
+			checked: Date.now(),
 		};
 		const pair = new WebSocketPair();
 		const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
@@ -159,7 +217,7 @@ export class ChatRoom extends DurableObject {
 	/** Pushes an event: the visitor's view to the visitor, the team's to the team. */
 	async broadcast(event: RoomEvent, teamEvent?: RoomEvent) {
 		this.send(this.sockets("visitor"), event);
-		this.send(this.sockets("team"), teamEvent ?? event);
+		await this.sendTeam(teamEvent ?? event);
 	}
 
 	/** Who is connected now. */
@@ -211,7 +269,7 @@ export class ChatRoom extends DurableObject {
 		}
 		const other: ChatRole = me.role === "visitor" ? "team" : "visitor";
 		if (m.type === "typing") {
-			this.send(this.sockets(other), {
+			const typing = {
 				type: "typing",
 				role: me.role,
 				name: me.name || null,
@@ -221,7 +279,9 @@ export class ChatRoom extends DurableObject {
 				...(me.role === "visitor" && typeof m.text === "string"
 					? { text: m.text.slice(0, 500) }
 					: {}),
-			});
+			};
+			if (other === "team") await this.sendTeam(typing, RECHECK_MS);
+			else this.send(this.sockets(other), typing);
 			return;
 		}
 		if (m.type === "seen" && me.role === "visitor" && me.conversation) {

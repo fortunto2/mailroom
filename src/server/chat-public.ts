@@ -630,6 +630,7 @@ export async function handleTeamLive(request: Request): Promise<Response> {
 				upgrade: "websocket",
 				"x-chat-role": "team",
 				"x-chat-masked": access.can("emails:unmasked") ? "0" : "1",
+				"x-chat-member": `${org.organizationId}:${session.user.id}`,
 				// The visitor sees "Ana is typing"; never an email address.
 				"x-chat-name": encodeURIComponent(
 					/@/.test(session.user.name ?? "")

@@ -4,6 +4,7 @@ import { handleApi } from "@/server/api";
 import { createKey } from "@/server/api-keys";
 import { db, schema } from "@/server/db";
 import { requestOfEmail, settleRequestLogs } from "@/server/request-logs";
+import { addSuppression } from "@/server/suppressions";
 import { fakeOutside, seedOrg } from "./helpers";
 
 // Request logs are written after the answer (setup.ts waits for them); the runner's own
@@ -203,6 +204,14 @@ describe("API", () => {
 		expect(fromOther.status).toBe(403);
 	});
 
+	it("refuses a key at once when another Worker revoked it", async () => {
+		const org = await orgWithKey();
+		expect((await call(org.token, "GET", "/emails")).status).toBe(200);
+		// The other Worker's delete reaches the database, not this one's memory.
+		await db.delete(schema.apiKeys).where(eq(schema.apiKeys.organization_id, org.id));
+		expect((await call(org.token, "GET", "/emails")).status).toBe(401);
+	});
+
 	it("limits a sending key to sending", async () => {
 		fakeOutside();
 		const org = await orgWithKey("sending");
@@ -219,6 +228,104 @@ describe("API", () => {
 		const list = await call(org.token, "GET", "/emails");
 		expect(list.status).toBe(401);
 		expect(await list.json()).toMatchObject({ name: "restricted_api_key" });
+	});
+
+	it("answers a retried request with the refusal its email got, not as accepted", async () => {
+		const aws = fakeOutside();
+		const org = await orgWithKey();
+		const send = async (key: string) => {
+			const res = await call(
+				org.token,
+				"POST",
+				"/emails",
+				{
+					from: `x@${org.domain}`,
+					to: "c@cliente.test",
+					subject: "Application",
+					text: "t",
+				},
+				{ "idempotency-key": key },
+			);
+			return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+		};
+		aws.failNext(400, "MessageRejected");
+		const refused = await send("form-1");
+		expect(refused.status).toBe(422);
+		const again = await send("form-1");
+		expect(again.status).toBe(422);
+		expect(again.body).toMatchObject({ id: refused.body.id, message: refused.body.message });
+
+		// Put off, not refused: accepted, until its tries run out.
+		aws.failNext(500, "InternalFailure");
+		const waiting = await send("form-2");
+		expect(waiting.status).toBe(200);
+		expect(await send("form-2")).toEqual(waiting);
+		await db
+			.update(schema.emails)
+			.set({ status: "failed", error: "SES is down" })
+			.where(eq(schema.emails.id, waiting.body.id as string));
+		expect(await send("form-2")).toMatchObject({
+			status: 422,
+			body: { id: waiting.body.id, message: "SES is down" },
+		});
+		expect(aws.sends).toHaveLength(0);
+	});
+
+	it("says at once that an email failed, and which was only suppressed", async () => {
+		const aws = fakeOutside({ deadDomains: ["no-existe.test"] });
+		const org = await orgWithKey();
+		await addSuppression(org.id, "left@cliente.test");
+		const send = async (to: string, key: string) => {
+			const res = await call(
+				org.token,
+				"POST",
+				"/emails",
+				{ from: `x@${org.domain}`, to, subject: "Application", text: "t" },
+				{ "idempotency-key": key },
+			);
+			return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+		};
+		const dead = await send("a@no-existe.test", "dead-1");
+		expect(dead).toMatchObject({
+			status: 422,
+			body: { id: expect.any(String), message: expect.stringContaining("a@no-existe.test") },
+		});
+		expect(await send("a@no-existe.test", "dead-1")).toEqual(dead);
+		const suppressed = { status: 200, body: { id: expect.any(String), status: "suppressed" } };
+		expect(await send("left@cliente.test", "left-1")).toEqual(suppressed);
+		expect(await send("left@cliente.test", "left-1")).toEqual(suppressed);
+		expect(aws.sends).toHaveLength(0);
+	});
+
+	it("says which emails of a batch failed or were only suppressed", async () => {
+		fakeOutside({ deadDomains: ["no-existe.test"] });
+		const org = await orgWithKey();
+		await addSuppression(org.id, "left@cliente.test");
+		const res = await call(
+			org.token,
+			"POST",
+			"/emails/batch",
+			["a@no-existe.test", "left@cliente.test"].map((to) => ({
+				from: `x@${org.domain}`,
+				to,
+				subject: "s",
+				text: "t",
+			})),
+		);
+		expect(res.status).toBe(200);
+		expect(await res.json()).toEqual({
+			data: [
+				{
+					id: expect.any(String),
+					status: "failed",
+					error: {
+						name: "send_failed",
+						message: expect.stringContaining("a@no-existe.test"),
+					},
+				},
+				{ id: expect.any(String), status: "suppressed" },
+			],
+		});
 	});
 
 	it("takes a batch of 100 with one Idempotency-Key and answers the same ids again", async () => {
@@ -440,12 +547,20 @@ describe("API", () => {
 			events: ["email.sent"],
 		});
 		const hook = await hookRes.text();
+		// A visitor's robot-check token, as a site passes it on (the call itself needn't work).
+		for (const field of ["turnstile", "cf-turnstile-response"])
+			await call(org.token, "POST", "/signup-forms/none/signups", {
+				email: "visitor@cliente.test",
+				[field]: "0.visitor-token",
+			});
 		await settleRequestLogs();
 		const r = schema.apiRequests;
 		const rows = await db.select().from(r).where(eq(r.organization_id, org.id));
 		const kept = rows.map((x) => `${x.request_body}\n${x.response_body}`).join("\n");
 		expect(kept).not.toContain(token);
 		expect(kept).toContain("[redacted]");
+		expect(kept).toContain("visitor@cliente.test");
+		expect(kept).not.toContain("0.visitor-token");
 		const secret = /whsec_[A-Za-z0-9+/=]+/.exec(hook)?.[0];
 		if (secret) expect(kept).not.toContain(secret);
 	});

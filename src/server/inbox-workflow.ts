@@ -1,5 +1,6 @@
 import { and, eq, inArray, isNotNull, isNull, lt, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
+import { maskDigits } from "@/lib/permissions";
 import { displayName, fillVariables, VARIABLES } from "@/lib/reply-variables";
 import { bareAddress } from "./aws/mime";
 
@@ -9,8 +10,7 @@ import { db, schema } from "./db";
 import type { MessageFlags } from "./db/schema";
 import { baseUrl } from "./env";
 import { ApiError, notFound, validation } from "./errors";
-import type { Inbox, InboxActor } from "./inboxes";
-import { logInbox, need } from "./inboxes";
+import { type Inbox, type InboxActor, logInbox, need } from "./inboxes";
 import { iso } from "./time";
 
 /**
@@ -665,7 +665,7 @@ export async function addNote(actor: InboxActor, x: Conversation, raw: unknown, 
 			body: v.text.slice(0, 800),
 			path: `/received/${x.id}`,
 			fields: [
-				{ label: "Conversation", value: x.subject || "(no subject)" },
+				{ label: "Conversation", value: maskDigits(x.subject || "(no subject)") },
 				{ label: "Contact", value: x.contact },
 			],
 			severity: "info",
@@ -994,6 +994,7 @@ export function assess(m: {
 	spf?: string | null;
 	dkim?: string | null;
 	dmarc?: string | null;
+	subject?: string | null;
 	text?: string | null;
 	html?: string | null;
 	/** The brand's own domains, for lookalikes. */
@@ -1010,9 +1011,8 @@ export function assess(m: {
 		});
 	else if (m.spf === "FAIL" && m.dkim === "FAIL")
 		reasons.push({ code: "auth", text: "It failed both SPF and DKIM", points: 30 });
-	const body = `${m.text ?? ""}\n${(m.html ?? "").replace(/<[^>]+>/g, " ")}`.slice(0, 200_000);
-	const injection = INJECTION.find((r) => r.test(body));
-	if (injection)
+	const body = [m.subject, m.text, m.html?.replace(/<[^>]+>/g, " ")].join("\n").slice(0, 2e5);
+	if (INJECTION.some((r) => r.test(body)))
 		reasons.push({
 			code: "prompt_injection",
 			text: "It has text that tries to give an AI instructions",
@@ -1785,7 +1785,7 @@ export async function checkSla(now = Date.now()) {
 			]);
 			const { dispatchTeamAlert } = await import("./team-alerts");
 			await dispatchTeamAlert(x.organization_id, "sla.breached", {
-				title: `SLA overdue (${w}): ${x.subject || "(no subject)"}`,
+				title: `SLA overdue (${w}): ${maskDigits(x.subject || "(no subject)")}`,
 				body:
 					w === "reply"
 						? `Reply to ${x.contact} was due ${x.sla_first_due_at}.`
@@ -1830,7 +1830,7 @@ export async function checkSla(now = Date.now()) {
 		]);
 		const { dispatchTeamAlert } = await import("./team-alerts");
 		await dispatchTeamAlert(x.organization_id, "sla.warning", {
-			title: `SLA due soon: ${x.subject || "(no subject)"}`,
+			title: `SLA due soon: ${maskDigits(x.subject || "(no subject)")}`,
 			body: `Reply to ${x.contact} is due ${x.sla_first_due_at}.`,
 			path: `/received/${x.id}`,
 			severity: "warning",

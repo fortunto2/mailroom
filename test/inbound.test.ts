@@ -845,7 +845,10 @@ describe("inbound rules and replies", () => {
 
 		const key = `inbound/${uid()}`;
 		const to = `reservas@${org.domain}`;
-		fakeAws({ objects: new Map([[key, MESSAGE(to)]]) });
+		fakeAws({
+			objects: new Map([[key, MESSAGE(to)]]),
+			mx: { "staff.test": ["mx.staff.test"] },
+		});
 		expect(await handleSns(await snsNotification(received({ to: [to], key })))).toBe("applied");
 		const row = await db
 			.select()
@@ -866,6 +869,7 @@ describe("inbound rules and replies", () => {
 			reply_to: ["Ana Guest <ana@guest.test>", to],
 			subject: "Booking question",
 			source: "system",
+			status: "queued",
 		});
 		const stored = await storedContent(copy?.id as string);
 		expect(stored?.content.text).toContain("Is breakfast included?");

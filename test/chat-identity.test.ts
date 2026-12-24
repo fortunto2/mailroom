@@ -1,12 +1,15 @@
+import { env } from "cloudflare:workers";
 import { eq } from "drizzle-orm";
 import { beforeAll, describe, expect, it, vi } from "vitest";
-import { saveChatWidget, setIdentitySecret } from "@/server/chat";
+import { notifyTeam, saveChatWidget, setIdentitySecret } from "@/server/chat";
 import { verifyIdentity } from "@/server/chat-identity";
 import { handleChat, publicConfig } from "@/server/chat-public";
 import { db, schema } from "@/server/db";
+import { ApiError } from "@/server/errors";
+import { sender } from "@/server/inbox-api";
 import { createInbox } from "@/server/inboxes";
 import { setSetting } from "@/server/settings";
-import { seedOrg, uid, useTopic } from "./helpers";
+import { fakeOutside, seedOrg, uid, useTopic } from "./helpers";
 
 vi.mock("cloudflare:workers", async (original) => ({
 	...(await original<typeof import("cloudflare:workers")>()),
@@ -295,5 +298,59 @@ describe("website chat: identity verification", () => {
 		expect(cfg.placeholder).toBe("Escriba un mensaje…");
 		expect(cfg.identity_required).toBe(true);
 		expect(JSON.stringify(cfg)).not.toContain("mrcs_");
+	});
+});
+
+describe("website chat: telling the team by email", () => {
+	it("tries once when the team's address takes no email, and again when it's only put off", async () => {
+		const aws = fakeOutside({ deadDomains: ["acme-books.test"] });
+		const { org, inbox, widget } = await setUp();
+		const s = sender({ source: "system" });
+		const t0 = Date.now();
+		const ask = () =>
+			call(widget.public_key, "start", {
+				body: { text: "Hello?", page: `${SITE}/`, client_id: uid() },
+			});
+		const emails = () =>
+			db.select().from(schema.emails).where(eq(schema.emails.organization_id, org.id));
+		expect((await ask()).status).toBe(201);
+		for (const minutes of [2, 3, 4]) await notifyTeam(t0 + minutes * 60_000, s);
+		expect((await emails()).map((e) => e.status)).toEqual(["failed"]);
+
+		await saveChatWidget(inbox, { notify: ["owner@cliente.test"] });
+		expect((await ask()).status).toBe(201);
+		const limited = { send: async () => Promise.reject(new ApiError(429, "rate", "Later")) };
+		expect(await notifyTeam(t0 + 5 * 60_000, limited)).toBe(0);
+		expect(await notifyTeam(t0 + 6 * 60_000, s)).toBe(1);
+		expect(aws.sends).toHaveLength(1);
+	});
+
+	it("without an inbox sender, tries again only who the notice didn't reach", async () => {
+		const aws = fakeOutside();
+		const { inbox, widget } = await setUp();
+		await saveChatWidget(inbox, { notify: ["ana@cliente.test", "leo@cliente.test"] });
+		await db
+			.update(schema.inboxes)
+			.set({ domain_id: null, reply_from: null })
+			.where(eq(schema.inboxes.id, inbox.id));
+		const vars = env as unknown as { SYSTEM_FROM?: string };
+		vars.SYSTEM_FROM = "Mailroom <no-reply@mailroom-platform.test>";
+		try {
+			const t0 = Date.now();
+			const asked = await call(widget.public_key, "start", {
+				body: { text: "Hello?", page: `${SITE}/`, client_id: uid() },
+			});
+			expect(asked.status).toBe(201);
+			aws.failNext(500, "InternalFailure");
+			expect(await notifyTeam(t0 + 2 * 60_000)).toBe(0);
+			expect(await notifyTeam(t0 + 3 * 60_000)).toBe(1);
+			expect(await notifyTeam(t0 + 4 * 60_000)).toBe(0);
+		} finally {
+			vars.SYSTEM_FROM = "";
+		}
+		expect(aws.sends.map((s) => s.body.Destination)).toEqual([
+			{ ToAddresses: ["leo@cliente.test"] },
+			{ ToAddresses: ["ana@cliente.test"] },
+		]);
 	});
 });

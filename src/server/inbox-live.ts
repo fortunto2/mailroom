@@ -1,4 +1,5 @@
 import { eq } from "drizzle-orm";
+import { maskDigits } from "../lib/permissions";
 import { chatRoom, openRoomSocket, pushToRoom } from "./chat-room";
 import { db, schema } from "./db";
 import { baseUrl } from "./env";
@@ -50,6 +51,7 @@ export async function handleInboxLive(request: Request): Promise<Response> {
 				"x-chat-role": "team",
 				"x-chat-user": session.user.id,
 				"x-chat-masked": access.can("emails:unmasked") ? "0" : "1",
+				"x-chat-member": `${org.organizationId}:${session.user.id}`,
 				"x-chat-name": encodeURIComponent(displayName),
 				"x-chat-avatar": /^https:\/\//.test(session.user.image ?? "")
 					? (session.user.image as string)
@@ -93,14 +95,16 @@ export async function notifyInboxChange(
 			if (hasAlert) {
 				const { dispatchTeamAlert } = await import("./team-alerts");
 				const event = detail.kind === "chat" ? "chat.started" : "inbox.inbound";
+				// Everyone in the channel reads it, whatever they may see here: its codes are dotted.
+				const subject = maskDigits(detail.subject ?? "");
 				await dispatchTeamAlert(brandId, event, {
 					title:
 						detail.kind === "chat"
 							? `New live chat${detail.contact ? ` from ${detail.contact}` : ""}`
-							: `New email: ${detail.subject || "(no subject)"}`,
+							: `New email: ${subject || "(no subject)"}`,
 					body:
 						detail.kind === "chat"
-							? detail.subject || "A visitor sent a message in live chat."
+							? subject || "A visitor sent a message in live chat."
 							: detail.contact
 								? `From ${detail.contact}`
 								: undefined,

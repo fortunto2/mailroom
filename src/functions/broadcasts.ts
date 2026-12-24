@@ -446,7 +446,7 @@ export const sendBroadcastTestFn = createServerFn({ method: "POST" })
 				.split(/[,;\s]+/)
 				.map((a) => a.trim())
 				.filter(Boolean);
-			return { id: await sendBroadcastTest(context.organizationId, x, to, "dashboard") };
+			return await sendBroadcastTest(context.organizationId, x, to, "dashboard");
 		}),
 	);
 

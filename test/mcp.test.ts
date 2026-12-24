@@ -3,6 +3,9 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it } from "vitest";
+// create_organization loads it when it's called: here it's loaded with the file, so the first test to
+// use it doesn't spend its time limit on that.
+import "@/server/auth";
 import { db, schema } from "@/server/db";
 import { handleOAuth } from "@/server/mcp/oauth";
 import { buildServer } from "@/server/mcp/server";

@@ -479,19 +479,19 @@ export function hasBlockConditions(doc: EmailDoc | null | undefined): boolean {
 }
 
 export function filterDocForContact(doc: EmailDoc, ctx?: BlockEvalContext): EmailDoc {
-	if (!ctx || !hasBlockConditions(doc)) return doc;
-	const blocks: Block[] = [];
-	for (const b of doc.blocks) {
-		if (!evaluateBlockCondition(b.show_if, ctx)) continue;
-		if (b.type === "columns") {
-			const c0 = b.columns[0].filter((x) => evaluateBlockCondition(x.show_if, ctx));
-			const c1 = b.columns[1].filter((x) => evaluateBlockCondition(x.show_if, ctx));
-			if (!c0.length && !c1.length) continue;
-			blocks.push({ ...b, columns: [c0, c1] });
-		} else {
-			blocks.push(b);
-		}
-	}
+	return ctx ? keepBlocks(doc, (b) => evaluateBlockCondition(b.show_if, ctx)) : doc;
+}
+
+/** The email as anyone may read it (its web page): without the blocks meant for some contacts. */
+export const publicDoc = (doc: EmailDoc | null) => doc && keepBlocks(doc, (b) => !b.show_if);
+
+function keepBlocks(doc: EmailDoc, keep: (b: Block) => boolean): EmailDoc {
+	if (!hasBlockConditions(doc)) return doc;
+	const blocks = doc.blocks.filter(keep).flatMap((b): Block[] => {
+		if (b.type !== "columns") return [b];
+		const [c0, c1] = [b.columns[0].filter(keep), b.columns[1].filter(keep)];
+		return c0.length || c1.length ? [{ ...b, columns: [c0, c1] }] : [];
+	});
 	return { ...doc, blocks };
 }
 

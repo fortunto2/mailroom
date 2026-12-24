@@ -1,3 +1,4 @@
+import { eq } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
 import {
 	aiSettingsView,
@@ -9,6 +10,7 @@ import {
 	summarizeConversationWithAi,
 } from "@/server/ai";
 import { createAutomation, simulateAutomation } from "@/server/automations";
+import { openRoomSocket } from "@/server/chat-room";
 import { createProperty, upsertContact } from "@/server/contacts";
 import {
 	bulkUpdateConversations,
@@ -16,8 +18,11 @@ import {
 	mergeConversations,
 	startConversation,
 } from "@/server/conversations";
+import { db, schema } from "@/server/db";
 import { sender } from "@/server/inbox-api";
+import { notifyInboxChange } from "@/server/inbox-live";
 import { memberActor } from "@/server/inboxes";
+import { saveAlertChannel } from "@/server/team-alerts";
 import { fakeOutside, seedOrg, uid } from "./helpers";
 
 function actorFor(orgId: string, userId = `user_${uid()}`) {
@@ -75,6 +80,149 @@ describe("Inbox upgrades, AI Copilot, and Automation dry-run", () => {
 
 		const full = await getConversation(actor, c1.id);
 		expect(full.timeline.filter((t) => t.type === "reply")).toHaveLength(2);
+	});
+
+	it("dots the digits of a new email's subject for a teammate who can't see codes", async () => {
+		const org = await seedOrg();
+		const join = async (masked: boolean) => {
+			const userId = `user_${uid()}`;
+			await db
+				.insert(schema.user)
+				.values({ id: userId, name: "Ana", email: `${userId}@x.test` });
+			await db.insert(schema.member).values({
+				id: `mem_${uid()}`,
+				organizationId: org.id,
+				userId,
+				role: "admin",
+				revokedPermissions: masked ? '["emails:unmasked"]' : null,
+				createdAt: new Date(),
+			});
+			const res = await openRoomSocket(
+				`org:${org.id}`,
+				new Request("https://mailroom.test/inbox-live", {
+					headers: {
+						upgrade: "websocket",
+						"x-chat-role": "team",
+						"x-chat-user": userId,
+						"x-chat-masked": masked ? "1" : "0",
+						"x-chat-member": `${org.id}:${userId}`,
+					},
+				}),
+			);
+			const ws = res.webSocket as WebSocket;
+			ws.accept();
+			const got: { type: string; subject?: string }[] = [];
+			ws.addEventListener("message", (e) => {
+				got.push(JSON.parse(e.data as string));
+			});
+			return { ws, subject: () => got.find((e) => e.type === "inbox.changed")?.subject };
+		};
+		const masked = await join(true);
+		const full = await join(false);
+		await notifyInboxChange(org.id, {
+			kind: "inbound",
+			conversation_id: "conv_1",
+			subject: "482913 is your code",
+			unread: true,
+		});
+		await vi.waitFor(() => expect(full.subject()).toBe("482913 is your code"));
+		await vi.waitFor(() => expect(masked.subject()).toBe("•••••• is your code"));
+		masked.ws.close();
+		full.ws.close();
+	});
+
+	it("has a tab that never said whose it is connect again, and shows it nothing", async () => {
+		const org = await seedOrg();
+		const res = await openRoomSocket(
+			`org:${org.id}`,
+			new Request("https://mailroom.test/inbox-live", {
+				headers: { upgrade: "websocket", "x-chat-role": "team", "x-chat-masked": "0" },
+			}),
+		);
+		const ws = res.webSocket as WebSocket;
+		ws.accept();
+		const seen: string[] = [];
+		let closed = 0;
+		ws.addEventListener("message", (e) => seen.push(JSON.parse(e.data as string).type));
+		ws.addEventListener("close", (e) => {
+			closed = e.code;
+		});
+		await notifyInboxChange(org.id, { kind: "inbound", subject: "482913 is your code" });
+		// Any code but 4000 and 1008 makes the dashboard connect again (use-inbox-live.ts).
+		await vi.waitFor(() => expect(closed).toBe(1012));
+		expect(seen).not.toContain("inbox.changed");
+	});
+
+	it("dots the codes in what a team's alert channel gets, and keeps the rest", async () => {
+		const org = await seedOrg();
+		const bodies: string[] = [];
+		fakeOutside({
+			extra: (url, init) => {
+				if (url.host !== "hooks.slack.com") return;
+				bodies.push(String(init?.body));
+				return new Response("ok");
+			},
+		});
+		await saveAlertChannel(org.id, {
+			name: "#support",
+			webhook_url: "https://hooks.slack.com/services/T000/B000/X",
+			events: ["inbox.inbound", "chat.started"],
+		});
+		const subject = "482913 is your code for Acme";
+		for (const kind of ["inbound", "chat"] as const)
+			await notifyInboxChange(org.id, { kind, subject, contact: "a@x.test", unread: true });
+		expect(bodies).toHaveLength(2);
+		for (const b of bodies) {
+			expect(b).toContain("•••••• is your code for Acme");
+			expect(b).not.toContain("482913");
+		}
+	});
+
+	it("stops showing codes to a tab whose member lost that permission, and drops one who left", async () => {
+		const org = await seedOrg();
+		const userId = `user_${uid()}`;
+		await db.insert(schema.user).values({ id: userId, name: "Ana", email: `${userId}@x.test` });
+		const id = `mem_${uid()}`;
+		const mine = eq(schema.member.id, id);
+		await db
+			.insert(schema.member)
+			.values({ id, organizationId: org.id, userId, role: "admin", createdAt: new Date() });
+		const res = await openRoomSocket(
+			`org:${org.id}`,
+			new Request("https://mailroom.test/inbox-live", {
+				headers: {
+					upgrade: "websocket",
+					"x-chat-role": "team",
+					"x-chat-masked": "0",
+					"x-chat-member": `${org.id}:${userId}`,
+				},
+			}),
+		);
+		const ws = res.webSocket as WebSocket;
+		ws.accept();
+		const subjects: string[] = [];
+		let closed = 0;
+		ws.addEventListener("message", (e) => {
+			const event = JSON.parse(e.data as string);
+			if (event.type === "inbox.changed") subjects.push(event.subject);
+		});
+		ws.addEventListener("close", (e) => {
+			closed = e.code;
+		});
+		const arrives = () =>
+			notifyInboxChange(org.id, { kind: "inbound", subject: "482913 is your code" });
+		await arrives();
+		await vi.waitFor(() => expect(subjects).toEqual(["482913 is your code"]));
+		await db
+			.update(schema.member)
+			.set({ revokedPermissions: '["emails:unmasked"]' })
+			.where(mine);
+		await arrives();
+		await vi.waitFor(() => expect(subjects[1]).toBe("•••••• is your code"));
+		await db.delete(schema.member).where(mine);
+		await arrives();
+		await vi.waitFor(() => expect(closed).toBe(1008));
+		expect(subjects).toHaveLength(2);
 	});
 
 	it("encrypts BYO AI keys, drafts replies, summarizes threads, and polishes text", async () => {

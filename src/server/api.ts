@@ -85,7 +85,7 @@ import {
 import { db, schema } from "./db";
 import { checkDomainHealth, domainHealth, healthView } from "./deliverability";
 import { kickDispatcher, rateGate } from "./dispatcher";
-import { ApiError, notFound, validation } from "./errors";
+import { ApiError, batchItem, notFound, validation } from "./errors";
 import { getFirewall, setFirewall } from "./firewall";
 import {
 	attachmentsView,
@@ -338,7 +338,7 @@ const sendEmail: Handler = async (req, auth) => {
 			{ status: res.status },
 		);
 	}
-	return json({ id: result.id });
+	return json({ id: result.id, status: result.status });
 };
 
 const sendBatch: Handler = async (req, auth) => {
@@ -369,7 +369,7 @@ const sendBatch: Handler = async (req, auth) => {
 		queue: true,
 		kick: kickDispatcher,
 	});
-	return json({ data: results.map((r) => ({ id: r.id })) });
+	return json({ data: results.map(batchItem) });
 };
 
 /** The brand a contacts call acts on: the request's, `?brand=`, the body's, or the organization's. */

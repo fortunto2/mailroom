@@ -178,11 +178,10 @@ export const sendTemplateTestFn = createServerFn({ method: "POST" })
 				.split(/[,;\s]+/)
 				.map((a) => a.trim())
 				.filter(Boolean);
-			const id = await sendTemplateTest(
+			return sendTemplateTest(
 				context.organizationId,
 				{ template: data.id, to, from: data.from, variables: data.variables },
 				"dashboard",
 			);
-			return { id };
 		}),
 	);

@@ -212,7 +212,9 @@ export async function purge(now: number) {
 			console.error("archive: emails not archived (kept for now)", error),
 		);
 	await deleteInChunks("email_events", "at", logsBefore, 8, notArchivedRaw);
-	await deleteInChunks("emails", "created_at", logsBefore, 8, notArchivedRaw);
+	// One still waiting to go (a paused domain's) is the queue itself: it stays, whatever its age.
+	const settled = ` AND status NOT IN ('queued', 'scheduled', 'sending')${notArchivedRaw}`;
+	await deleteInChunks("emails", "created_at", logsBefore, 8, settled);
 	await deleteInChunks("dmarc_rows", "begin_at", logsBefore);
 	await deleteInChunks("dmarc_reports", "begin_at", logsBefore);
 	await deleteInChunks(
