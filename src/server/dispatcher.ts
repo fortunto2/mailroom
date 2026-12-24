@@ -1,13 +1,12 @@
 import { DurableObject, env } from "cloudflare:workers";
 import { and, asc, eq, inArray, isNotNull, lte, or, sql } from "drizzle-orm";
-import { suppressedAmong } from "./address-checks";
 import { bareAddress } from "./aws/mime";
-import { SesError } from "./aws/ses";
+import { NoAnswerError, SesError } from "./aws/ses";
 import { credentialsRefused } from "./aws-health";
 import { broadcastContent } from "./broadcasts";
 import { ALL_BROADCASTS_GROUP } from "./contacts";
 import { bump } from "./counters";
-import { db, schema } from "./db";
+import { chunk, db, schema } from "./db";
 import { retrying } from "./db/retry";
 import { maxSendRate } from "./env";
 import { gzipJson } from "./gzip";
@@ -19,11 +18,11 @@ import {
 	markRefused,
 	markSent,
 	type Prepared,
+	recipientsOf,
 	type StoredContent,
 	storedContents,
 } from "./send";
 import { dayOf, iso } from "./time";
-import { unsubscribedAmong } from "./unsubscribes";
 import { emitEvent } from "./webhooks";
 
 /**
@@ -49,6 +48,8 @@ const CLAIM_MS = 5 * 60_000;
 const TAKEN = "taken:";
 /** How soon what couldn't be recorded is tried again. */
 const SETTLE_MS = 60_000;
+/** How many a run settles: their rows are read in one query (D1 takes 100 parameters). */
+const SETTLE_PAGE = 90;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -72,7 +73,10 @@ export class Dispatcher extends DurableObject {
 		await this.wake(Date.now());
 	}
 
-	/** An email its provider took outside a run, that D1 couldn't record (send.ts): it's settled here. */
+	/**
+	 * An immediate send (send.ts) its provider took and D1 couldn't record, or, without a message
+	 * id, one its provider never answered for: it's settled here, once SES's event had its chance.
+	 */
 	async note(emailId: string, messageId: string): Promise<void> {
 		await this.ctx.storage.put(TAKEN + emailId, messageId);
 		await this.wake(Date.now() + SETTLE_MS);
@@ -104,35 +108,49 @@ export class Dispatcher extends DurableObject {
 		}
 	}
 
-	/**
-	 * What earlier runs handed over and didn't finish. With a message id, it's recorded. Without
-	 * one, nobody knows whether the provider took it, so it fails rather than go twice (as an
-	 * interrupted immediate send does, cron.ts); SES's event, if it comes, still moves it on.
-	 */
+	/** Where the last settling stopped, so what can't be settled doesn't hold up the rest. */
+	private settled: string | undefined;
+
+	/** What earlier runs handed over and didn't finish, a page a run. */
 	private async settle(now: number): Promise<void> {
-		const open = await this.ctx.storage.list<string>({ prefix: TAKEN, limit: 90 });
+		const open = await this.ctx.storage.list<string>({
+			prefix: TAKEN,
+			startAfter: this.settled,
+			limit: SETTLE_PAGE,
+		});
+		this.settled = open.size === SETTLE_PAGE ? [...open.keys()].at(-1) : undefined;
 		if (!open.size) return;
 		const e = schema.emails;
 		const ids = [...open.keys()].map((k) => k.slice(TAKEN.length));
-		const rows = new Map(
-			(await db.select().from(e).where(inArray(e.id, ids))).map((r) => [r.id, r]),
-		);
-		for (const id of ids) {
-			const row = rows.get(id);
-			const messageId = open.get(TAKEN + id);
-			if (row && messageId) {
-				await this.finish(id, messageId);
-				continue;
-			}
-			if (row?.status === "sending") {
-				// Another run is still at it.
-				if ((row.locked_until ?? "") >= iso(now)) continue;
-				const why = "Interrupted before its provider answered; check the events";
-				await markRefused(row, new SesError(400, "Interrupted", why), now);
-			} else if (row && !["queued", "scheduled", "failed"].includes(row.status))
-				await dropAttachments(id, (await storedContents([id])).get(id)?.content);
-			await this.ctx.storage.delete(TAKEN + id);
-		}
+		const rows = await db.select().from(e).where(inArray(e.id, ids));
+		const byId = new Map(rows.map((r) => [r.id, r]));
+		for (const id of ids)
+			await this.settleOne(id, byId.get(id), open.get(TAKEN + id), now).catch((error) =>
+				console.error("dispatcher: not settled yet", id, error),
+			);
+	}
+
+	/**
+	 * With a message id, it's recorded. Without one, nobody knows whether the provider took it, so
+	 * it fails rather than go twice (as an interrupted immediate send does, cron.ts); SES's event,
+	 * if it comes, still moves it on.
+	 */
+	private async settleOne(
+		id: string,
+		row: EmailRow | undefined,
+		messageId: string | undefined,
+		now: number,
+	) {
+		if (row && messageId) return this.finish(id, messageId);
+		if (row?.status === "sending") {
+			// Another run is still at it, or (an immediate send, never claimed) it only just went.
+			const until = row.locked_until ?? iso(Date.parse(row.created_at) + SETTLE_MS);
+			if (until >= iso(now)) return;
+			const why = "Its provider didn't answer: it may have gone, check the events";
+			await markRefused(row, new SesError(400, "NoAnswer", why), now);
+		} else if (row && !["queued", "scheduled", "failed"].includes(row.status))
+			await dropAttachments(id, (await storedContents([id])).get(id)?.content);
+		await this.ctx.storage.delete(TAKEN + id);
 	}
 
 	async alarm(): Promise<void> {
@@ -145,6 +163,12 @@ export class Dispatcher extends DurableObject {
 		const bodies = await storedContents(claimed.map((r) => r.id));
 		const stopped = await stoppedBroadcasts(claimed);
 		const warmupCounts = new Map<string, { sent: number; bounced: number }>();
+		// Their claims are let go, so the run that gets to them can tell nobody is at it.
+		if (open.size)
+			await release(
+				[...open.keys()].map((k) => k.slice(TAKEN.length)),
+				now,
+			);
 		for (const row of claimed) {
 			if (open.has(TAKEN + row.id)) continue;
 			let noted = false;
@@ -201,22 +225,26 @@ export class Dispatcher extends DurableObject {
 					await cancelClaimed(row.id, Date.now());
 					continue;
 				}
-				// Unsubscribed or suppressed since it was queued: it doesn't go either.
-				const left = row.broadcast_id ? await leftSince(row) : null;
-				if (left) {
-					await suppressClaimed(row, left, Date.now());
-					continue;
-				}
-				// Noted before it goes: if nothing after this can be written, it still isn't resent.
-				await this.ctx.storage.put(TAKEN + row.id, "");
-				noted = true;
-				const messageId = await deliver(ctx, row, stored.content);
+				// Unsubscribed or suppressed since it was queued: it doesn't go to them either.
+				if (!(await stillFor(row))) continue;
+				const messageId = await deliver(ctx, row, stored.content, {
+					// Noted before it goes: if nothing after this can be written, it isn't resent.
+					asking: async () => {
+						await this.ctx.storage.put(TAKEN + row.id, "");
+						noted = true;
+					},
+				});
 				await this.finish(row.id, messageId, stored.content);
 				if (warmupKey) {
 					const c = warmupCounts.get(warmupKey);
 					if (c) c.sent += 1;
 				}
 			} catch (error) {
+				// It may have gone: it stays noted, and is settled once its claim runs out.
+				if (error instanceof NoAnswerError) {
+					console.error("dispatcher: no answer", row.id, error);
+					continue;
+				}
 				// It didn't go, so the note goes first (left behind, the next run clears it).
 				if (noted)
 					await this.ctx.storage
@@ -268,38 +296,77 @@ async function cancelClaimed(emailId: string, now: number) {
 
 type EmailRow = typeof schema.emails.$inferSelect;
 
-/**
- * Why a broadcast's email no longer goes to its contact: suppressed, or out of its topic or of
- * every broadcast, since it was queued (a local-time send waits up to a day, a paused brand
- * longer). Read fresh; null when it still goes.
- */
-async function leftSince(row: EmailRow): Promise<string | null> {
-	const address = bareAddress(row.to[0] ?? "").toLowerCase();
-	const groups = [
-		...new Set([row.unsubscribe_group ?? ALL_BROADCASTS_GROUP, ALL_BROADCASTS_GROUP]),
-	];
-	const [suppressed, ...out] = await Promise.all([
-		suppressedAmong(row.organization_id, [address]),
-		...groups.map((g) => unsubscribedAmong(row.organization_id, g, [address])),
-	]);
-	const group = groups.find((_, i) => out[i]?.has(address));
-	return suppressed[address] ?? (group ? `unsubscribed (${group})` : null);
+/** Emails claimed only to find they were handed over before: still being sent, held by nobody. */
+async function release(ids: string[], now: number) {
+	const e = schema.emails;
+	for (const part of chunk(ids))
+		await db
+			.update(e)
+			.set({ locked_until: iso(now - 1) })
+			.where(and(inArray(e.id, part), eq(e.status, "sending")));
 }
 
 /**
- * A claimed email whose recipient left: recorded as suppressed, the same as one never queued. The
- * row, the counters and the webhooks go in together or not at all (then it's tried again).
+ * Drops who left since the email was queued (a scheduled one waits up to a month, a paused
+ * brand's longer): false when nobody is left to send it to, and it's recorded as suppressed.
  */
-async function suppressClaimed(row: EmailRow, reason: string, now: number) {
+async function stillFor(row: EmailRow): Promise<boolean> {
+	const left = await leftSince(row);
+	if (!Object.keys(left).length) return true;
+	row.dropped = { ...row.dropped, ...left };
+	const { to, cc, bcc } = recipientsOf(row);
+	if (to.length || cc.length || bcc.length) {
+		const e = schema.emails;
+		await db.update(e).set({ dropped: row.dropped }).where(eq(e.id, row.id));
+		return true;
+	}
+	await suppressClaimed(row, row.dropped, Date.now());
+	return false;
+}
+
+/**
+ * Its recipients now suppressed or out of its group (for a broadcast's, every broadcast too),
+ * with why. Read fresh, in one query: a run sends 100, and D1 answers 1,000 queries in it.
+ */
+async function leftSince(row: EmailRow): Promise<Record<string, string>> {
+	const all = [...row.to, ...(row.cc ?? []), ...(row.bcc ?? [])];
+	const list = JSON.stringify(all.map((a) => bareAddress(a).toLowerCase()));
+	const groups = JSON.stringify([
+		...(row.unsubscribe_group ? [row.unsubscribe_group] : []),
+		...(row.broadcast_id ? [ALL_BROADCASTS_GROUP] : []),
+	]);
+	const { suppressions: s, unsubscribes: u } = schema;
+	const among = (column: unknown, json: string) =>
+		sql`${column} IN (SELECT value FROM json_each(${json}))`;
+	// A later row wins: suppressed, then its own group, then every broadcast.
+	const rows = await db.all<{ address: string; why: string }>(sql`
+		SELECT ${u.address} AS address, 'unsubscribed (' || ${u.group} || ')' AS why,
+			${u.group} = ${row.unsubscribe_group} AS rank
+		FROM ${u} WHERE ${eq(u.organization_id, row.organization_id)}
+			AND ${among(u.group, groups)} AND ${among(u.address, list)}
+		UNION ALL
+		SELECT ${s.address}, 'suppressed (' || ${s.reason} || ')', 2
+		FROM ${s} WHERE ${eq(s.organization_id, row.organization_id)} AND ${among(s.address, list)}
+		ORDER BY rank`);
+	return Object.fromEntries(rows.map((r) => [r.address, r.why]));
+}
+
+/**
+ * A claimed email whose recipients all left: recorded as suppressed, the same as one never
+ * queued. The row, the counters and the webhooks go in together or not at all (then it's tried
+ * again).
+ */
+async function suppressClaimed(row: EmailRow, dropped: Record<string, string>, now: number) {
 	const e = schema.emails;
-	const address = bareAddress(row.to[0] ?? "").toLowerCase();
-	const error = `${address}: ${reason}`;
+	const error = Object.entries(dropped)
+		.map(([address, why]) => `${address}: ${why}`)
+		.join("; ");
 	const suppressed = db
 		.update(e)
 		.set({
 			// Not this run's any more: a status can't be null, so nothing is written.
 			status: sql`CASE WHEN ${e.status} = 'sending' THEN 'suppressed' END`,
-			dropped: { [address]: reason },
+			dropped,
 			error,
 			send_at: null,
 			locked_until: null,
@@ -405,7 +472,7 @@ const stub = () => {
 	return ns.get(ns.idFromName("dispatcher"));
 };
 
-/** An immediate send its provider took and D1 couldn't record. Never throws: the email has gone. */
+/** Dispatcher.note, for an immediate send. Never throws: the email has gone, or may have. */
 export async function noteSent(emailId: string, messageId: string): Promise<void> {
 	await stub()
 		.note(emailId, messageId)

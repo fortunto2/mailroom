@@ -55,7 +55,6 @@ maps = []
 theirs = ["test/fixtures/*.pem"]   # a fake signing pair the SNS tests verify against, not a key
 
 [repo.long]   # modules over the line limit today: debt that may not grow
-"src/server/send.ts" = 1001
 "src/components/account-security.tsx" = 1171
 "src/components/chat-thread.tsx" = 1184
 "src/components/email-builder.tsx" = 3173

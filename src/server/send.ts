@@ -3,7 +3,7 @@ import { z } from "zod";
 import { refuseFile } from "../lib/file-safety";
 import { suppressedAmong, undeliverable } from "./address-checks";
 import { bareAddress, buildMime, encodeAddress, utf8Base64 } from "./aws/mime";
-import { SesError, sendRaw } from "./aws/ses";
+import { NoAnswerError, SesError, sendRaw } from "./aws/ses";
 import { sha256Hex } from "./aws/sigv4";
 import { credentialsRefused, credentialsWorked } from "./aws-health";
 import { brandIds, brandIn } from "./brands";
@@ -534,7 +534,8 @@ export async function deliver(
 	ctx: OrgContext,
 	row: typeof schema.emails.$inferSelect,
 	content: StoredContent,
-	o: { gate?: (brandId: string) => Promise<void> } = {},
+	/** `asking` runs right before the provider is asked: whatever fails earlier, nothing went. */
+	o: { gate?: (brandId: string) => Promise<void>; asking?: () => Promise<void> } = {},
 ): Promise<string> {
 	const { to, cc, bcc } = recipientsOf(row);
 	// The one-click link is the first recipient's: send one email per address with a group.
@@ -576,19 +577,25 @@ export async function deliver(
 	await o.gate?.(ctx.id);
 	// Optional pluggable transport (Resend / Postmark starter fallback) when enabled for this brand.
 	const { sendViaExternalTransport } = await import("./transports");
-	const externalId = await sendViaExternalTransport(ctx.id, {
-		from: row.from,
-		to,
-		cc,
-		bcc,
-		reply_to: row.reply_to ?? undefined,
-		subject: row.subject,
-		// The same html, text, headers and attachments the MIME above has: a provider that takes
-		// the email takes all of it.
-		...body,
-	});
+	const externalId = await sendViaExternalTransport(
+		ctx.id,
+		{
+			from: row.from,
+			to,
+			cc,
+			bcc,
+			reply_to: row.reply_to ?? undefined,
+			subject: row.subject,
+			// The same html, text, headers and attachments the MIME above has: a provider that takes
+			// the email takes all of it.
+			...body,
+		},
+		{ id: row.id, asking: o.asking },
+	);
 	if (externalId) return externalId;
-	const messageId = await sendRaw(await awsFor(ctx.id), {
+	const aws = await awsFor(ctx.id);
+	await o.asking?.();
+	const messageId = await sendRaw(aws, {
 		raw: utf8Base64(raw),
 		from: encodeAddress(row.from),
 		to: to.map(bareAddress),
@@ -890,6 +897,12 @@ export async function createEmails(
 			});
 			results.push({ id: row.id, status: "sent" });
 		} catch (refused) {
+			// It may have gone: the Dispatcher fails it unless SES's event says it did.
+			if (refused instanceof NoAnswerError) {
+				await (await import("./dispatcher")).noteSent(row.id, "");
+				results.push({ id: row.id, status: "sending" });
+				continue;
+			}
 			// The record of an immediate send has no attachments: kept now, for the retry (or, too
 			// large to keep, the refusal is final).
 			const { keepForRetry } = await import("./dispatcher");
@@ -947,41 +960,6 @@ export async function storedContent(emailId: string) {
 	};
 }
 
-/** An email's kept inline images as data: URLs by cid, for the dashboard's preview. */
-export async function inlineImagesOf(
-	organizationId: string,
-	attachments: AttachmentInfo[],
-): Promise<Record<string, string>> {
-	const wanted = attachments.filter((a) => a.content_id && a.image);
-	if (!wanted.length) return {};
-	const hashes = [...new Set(wanted.map((a) => a.image as string))];
-	const rows = [];
-	for (const part of chunk(hashes)) {
-		const found = await db
-			.select()
-			.from(schema.inlineImages)
-			.where(
-				and(
-					eq(schema.inlineImages.organization_id, organizationId),
-					inArray(schema.inlineImages.hash, part),
-				),
-			);
-		rows.push(...found);
-	}
-	const byHash = new Map(
-		rows.map((r) => [
-			r.hash,
-			`data:${r.content_type};base64,${Buffer.from(r.bytes as unknown as ArrayBuffer).toString("base64")}`,
-		]),
-	);
-	const out: Record<string, string> = {};
-	for (const a of wanted) {
-		const url = byHash.get(a.image as string);
-		if (url) out[(a.content_id as string).replace(/^<|>$/g, "")] = url;
-	}
-	return out;
-}
-
 /** The stored content of several emails in one query (the Dispatcher's run). */
 export async function storedContents(emailIds: string[]) {
 	const out = new Map<string, NonNullable<Awaited<ReturnType<typeof storedContent>>>>();
@@ -991,11 +969,12 @@ export async function storedContents(emailIds: string[]) {
 			.select()
 			.from(schema.emailBodies)
 			.where(inArray(schema.emailBodies.email_id, part));
-		for (const row of rows)
-			out.set(row.email_id, {
-				content: await gunzipJson<StoredContent>(row.content as unknown as ArrayBuffer),
-				attachments: row.attachments ?? [],
-			});
+		for (const row of rows) {
+			const bytes = row.content as unknown as ArrayBuffer;
+			// One that can't be read is left out: it's as good as gone, and the others aren't.
+			const content = await gunzipJson<StoredContent>(bytes).catch(() => null);
+			if (content) out.set(row.email_id, { content, attachments: row.attachments ?? [] });
+		}
 	}
 	return out;
 }

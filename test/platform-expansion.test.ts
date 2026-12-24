@@ -295,12 +295,16 @@ describe("platform expansion", () => {
 		it("routes sends through Resend when configured and returns null for SES", async () => {
 			const org = await seedOrg();
 			expect(
-				await sendViaExternalTransport(org.id, {
-					from: `hi@${org.domain}`,
-					to: ["u@example.com"],
-					subject: "SES default",
-					text: "hello",
-				}),
+				await sendViaExternalTransport(
+					org.id,
+					{
+						from: `hi@${org.domain}`,
+						to: ["u@example.com"],
+						subject: "SES default",
+						text: "hello",
+					},
+					{ id: "email_1" },
+				),
 			).toBeNull();
 
 			await saveBrandTransport(org.id, {
@@ -314,23 +318,31 @@ describe("platform expansion", () => {
 			vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
 				Response.json({ id: "re_msg_999" }, { status: 200 }),
 			);
-			const id = await sendViaExternalTransport(org.id, {
-				from: `hi@${org.domain}`,
-				to: ["u@example.com"],
-				subject: "Via Resend",
-				html: "<p>Hi</p>",
-			});
+			const id = await sendViaExternalTransport(
+				org.id,
+				{
+					from: `hi@${org.domain}`,
+					to: ["u@example.com"],
+					subject: "Via Resend",
+					html: "<p>Hi</p>",
+				},
+				{ id: "email_1" },
+			);
 			expect(id).toBe("resend:re_msg_999");
 
 			// Switch back to SES
 			await saveBrandTransport(org.id, { provider: "ses" });
 			expect(
-				await sendViaExternalTransport(org.id, {
-					from: `hi@${org.domain}`,
-					to: ["u@example.com"],
-					subject: "Back to SES",
-					text: "hi",
-				}),
+				await sendViaExternalTransport(
+					org.id,
+					{
+						from: `hi@${org.domain}`,
+						to: ["u@example.com"],
+						subject: "Back to SES",
+						text: "hi",
+					},
+					{ id: "email_1" },
+				),
 			).toBeNull();
 		});
 
