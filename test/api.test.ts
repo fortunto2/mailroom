@@ -4,6 +4,7 @@ import { handleApi } from "@/server/api";
 import { createKey } from "@/server/api-keys";
 import { db, schema } from "@/server/db";
 import { requestOfEmail, settleRequestLogs } from "@/server/request-logs";
+import { addSuppression } from "@/server/suppressions";
 import { fakeOutside, seedOrg } from "./helpers";
 
 // Request logs are written after the answer (setup.ts waits for them); the runner's own
@@ -259,6 +260,32 @@ describe("API", () => {
 			status: 422,
 			body: { id: waiting.body.id, message: "SES is down" },
 		});
+		expect(aws.sends).toHaveLength(0);
+	});
+
+	it("says at once that an email failed, and which was only suppressed", async () => {
+		const aws = fakeOutside({ deadDomains: ["no-existe.test"] });
+		const org = await orgWithKey();
+		await addSuppression(org.id, "left@cliente.test");
+		const send = async (to: string, key: string) => {
+			const res = await call(
+				org.token,
+				"POST",
+				"/emails",
+				{ from: `x@${org.domain}`, to, subject: "Application", text: "t" },
+				{ "idempotency-key": key },
+			);
+			return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+		};
+		const dead = await send("a@no-existe.test", "dead-1");
+		expect(dead).toMatchObject({
+			status: 422,
+			body: { id: expect.any(String), message: expect.stringContaining("a@no-existe.test") },
+		});
+		expect(await send("a@no-existe.test", "dead-1")).toEqual(dead);
+		const suppressed = { status: 200, body: { id: expect.any(String), status: "suppressed" } };
+		expect(await send("left@cliente.test", "left-1")).toEqual(suppressed);
+		expect(await send("left@cliente.test", "left-1")).toEqual(suppressed);
 		expect(aws.sends).toHaveLength(0);
 	});
 

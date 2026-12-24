@@ -1,12 +1,14 @@
 import { eq } from "drizzle-orm";
 import { beforeAll, describe, expect, it, vi } from "vitest";
-import { saveChatWidget, setIdentitySecret } from "@/server/chat";
+import { notifyTeam, saveChatWidget, setIdentitySecret } from "@/server/chat";
 import { verifyIdentity } from "@/server/chat-identity";
 import { handleChat, publicConfig } from "@/server/chat-public";
 import { db, schema } from "@/server/db";
+import { ApiError } from "@/server/errors";
+import { sender } from "@/server/inbox-api";
 import { createInbox } from "@/server/inboxes";
 import { setSetting } from "@/server/settings";
-import { seedOrg, uid, useTopic } from "./helpers";
+import { fakeOutside, seedOrg, uid, useTopic } from "./helpers";
 
 vi.mock("cloudflare:workers", async (original) => ({
 	...(await original<typeof import("cloudflare:workers")>()),
@@ -295,5 +297,30 @@ describe("website chat: identity verification", () => {
 		expect(cfg.placeholder).toBe("Escriba un mensaje…");
 		expect(cfg.identity_required).toBe(true);
 		expect(JSON.stringify(cfg)).not.toContain("mrcs_");
+	});
+});
+
+describe("website chat: telling the team by email", () => {
+	it("tries once when the team's address takes no email, and again when it's only put off", async () => {
+		const aws = fakeOutside({ deadDomains: ["acme-books.test"] });
+		const { org, inbox, widget } = await setUp();
+		const s = sender({ source: "system" });
+		const t0 = Date.now();
+		const ask = () =>
+			call(widget.public_key, "start", {
+				body: { text: "Hello?", page: `${SITE}/`, client_id: uid() },
+			});
+		const emails = () =>
+			db.select().from(schema.emails).where(eq(schema.emails.organization_id, org.id));
+		expect((await ask()).status).toBe(201);
+		for (const minutes of [2, 3, 4]) await notifyTeam(t0 + minutes * 60_000, s);
+		expect((await emails()).map((e) => e.status)).toEqual(["failed"]);
+
+		await saveChatWidget(inbox, { notify: ["owner@cliente.test"] });
+		expect((await ask()).status).toBe(201);
+		const limited = { send: async () => Promise.reject(new ApiError(429, "rate", "Later")) };
+		expect(await notifyTeam(t0 + 5 * 60_000, limited)).toBe(0);
+		expect(await notifyTeam(t0 + 6 * 60_000, s)).toBe(1);
+		expect(aws.sends).toHaveLength(1);
 	});
 });

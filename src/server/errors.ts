@@ -18,5 +18,9 @@ export class ApiError extends Error {
 	}
 }
 
+/** An email refused for good (send.ts): it's on record as failed, and trying again adds another. */
+export const isFinal = (error: unknown) =>
+	error instanceof ApiError && ["send_failed", "message_rejected"].includes(error.code);
+
 export const validation = (message: string) => new ApiError(422, "validation_error", message);
 export const notFound = (what = "Resource") => new ApiError(404, "not_found", `${what} not found`);

@@ -338,7 +338,7 @@ const sendEmail: Handler = async (req, auth) => {
 			{ status: res.status },
 		);
 	}
-	return json({ id: result.id });
+	return json({ id: result.id, status: result.status });
 };
 
 const sendBatch: Handler = async (req, auth) => {

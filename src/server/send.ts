@@ -503,12 +503,21 @@ async function record(prepared: Prepared[], guards: QueueGuard[] = []) {
 		if (results[start + i]?.results.length) throw guard.error;
 }
 
+/** An email as its record has it: a failed one carries why, so nobody takes it for accepted. */
+const resultOf = (r: { id: string; status: EmailStatus; error?: string | null }): SendResult => ({
+	id: r.id,
+	status: r.status,
+	...(r.status === "failed"
+		? { error: new ApiError(422, "send_failed", r.error ?? "The email wasn't sent") }
+		: {}),
+});
+
 /** A request's emails each have a key: the first the request's own, the others numbered. */
 const keyOf = (key: string, i: number) => (i === 0 ? key : `${key}#${i}`);
 
 /**
  * Idempotency: what became of the emails already recorded under this key, if the request is the
- * same. One that failed is still a failure: answered as accepted, nobody would try again.
+ * same.
  */
 async function replay(
 	organizationId: string,
@@ -550,9 +559,7 @@ async function replay(
 	return keys.map((k) => {
 		const r = byKey.get(k);
 		if (!r) return { id: row.id, status: "queued" };
-		if (r.status !== "failed") return { id: r.id, status: r.status };
-		const error = new ApiError(422, "send_failed", r.error ?? "The email wasn't sent");
-		return { id: r.id, status: r.status, error };
+		return resultOf(r);
 	});
 }
 
@@ -874,7 +881,7 @@ export async function createEmails(
 				{ reason: row.error },
 				now,
 			);
-			results.push({ id: row.id, status: row.status });
+			results.push(resultOf(row));
 			continue;
 		}
 		if (row.status !== "sending") {
