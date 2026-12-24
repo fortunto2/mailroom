@@ -109,6 +109,13 @@ const unansweredSince = (error: string | null | undefined) =>
 	/^Resend gave no answer, first asked (\S+Z): /.exec(error ?? "")?.[1];
 
 /**
+ * What to keep as an email's error after `error`: that Resend may have it outlives an error of
+ * ours before Resend is asked again, or another provider could then send it twice.
+ */
+export const refusal = (kept: string | null | undefined, error: unknown): string =>
+	kept && unansweredSince(kept) ? kept : error instanceof Error ? error.message : String(error);
+
+/**
  * If the brand has an active non-SES transport (Resend or Postmark), sends via its HTTP API
  * and returns the provider's message id. Otherwise returns null so the caller uses Amazon SES.
  */

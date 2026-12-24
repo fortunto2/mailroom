@@ -5,7 +5,7 @@ import { defaultCredentialsError } from "@/server/aws-health";
 import { db, schema } from "@/server/db";
 import { claimDue, type Dispatcher } from "@/server/dispatcher";
 import { applySesEvent } from "@/server/events";
-import { createEmails, MAX_ATTEMPTS, parseSend, storedContent } from "@/server/send";
+import { createEmails, MAX_ATTEMPTS, markRefused, parseSend, storedContent } from "@/server/send";
 import { setSetting } from "@/server/settings";
 import { addSuppression } from "@/server/suppressions";
 import * as transports from "@/server/transports";
@@ -703,6 +703,23 @@ describe("sending", () => {
 			await via("ses");
 			expect(await again()).toMatchObject(mayHaveGone);
 			expect(asked).toEqual(["api.resend.com"]);
+			expect(aws.sends).toHaveLength(0);
+		});
+
+		it("remembers Resend wasn't heard from when something of ours fails before it's asked again", async () => {
+			const { aws, asked, via, id, again } = await viaResend(timeout);
+			const row = await emailRow(id);
+			await db
+				.update(schema.emails)
+				.set({ status: "sending" })
+				.where(eq(schema.emails.id, id));
+			expect(await markRefused(row as never, new Error("D1_ERROR: overloaded"))).toBe(
+				"retry",
+			);
+			await via("ses");
+			await again();
+			expect(await again()).toMatchObject(mayHaveGone);
+			expect(asked).toHaveLength(1);
 			expect(aws.sends).toHaveLength(0);
 		});
 
