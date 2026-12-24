@@ -193,6 +193,50 @@ describe("a chunk that fails", () => {
 	});
 });
 
+describe("a reschedule while its first chunk is being prepared", () => {
+	it("wins: nothing goes out until the new time, and then as asked", async () => {
+		const { org, b } = await setUp(3);
+		const t0 = Date.parse("2026-11-10T12:00:00Z");
+		const later = "2026-11-17T12:00:00.000Z";
+		await db
+			.update(schema.broadcasts)
+			.set({ subject: "Hi {{{EMAIL}}}" })
+			.where(eq(schema.broadcasts.id, b.id));
+		await sendBroadcast(org.id, b.id, null, t0);
+		// It's moved while the second contact's subject is filled in (their survey link is signed).
+		const sign = crypto.subtle.sign.bind(crypto.subtle);
+		let calls = 0;
+		let moved: string | null | undefined;
+		const spy = vi.spyOn(crypto.subtle, "sign").mockImplementation((async (
+			...a: Parameters<typeof sign>
+		) => {
+			if (++calls === 2)
+				moved = (
+					await sendBroadcast(org.id, b.id, later, t0 + 1000, {
+						ab_test: { subjects: ["B {{{EMAIL}}}"], size: 50 },
+					})
+				).scheduled_at;
+			return sign(...a);
+		}) as typeof crypto.subtle.sign);
+		const queued = await runBroadcasts(t0, b.id);
+		spy.mockRestore();
+		expect(moved).toBe(later);
+		expect(queued).toBe(0);
+		expect(await emailsOf(b.id)).toHaveLength(0);
+		expect(await broadcast(b.id)).toMatchObject({
+			status: "scheduled",
+			scheduled_at: later,
+			cursor: null,
+			queued: 0,
+			started_at: null,
+			error: null,
+		});
+		expect(await runBroadcasts(t0 + 60_000, b.id)).toBe(0);
+		await runBroadcasts(Date.parse(later), b.id);
+		expect((await broadcast(b.id))?.status).toBe("testing");
+	});
+});
+
 describe("local-time sends", () => {
 	it("knows when a wall-clock time happens in a zone", () => {
 		expect(

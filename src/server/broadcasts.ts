@@ -663,10 +663,11 @@ async function advance(x: Broadcast, now: number) {
 	}
 }
 
-/** The broadcast is still going out, and no run moved it on since `x` was read. */
+/** The broadcast is still going out, and no run, reschedule or edit changed it since `x` was read. */
 const stillAt = (x: Broadcast) =>
 	and(
 		eq(b.id, x.id),
+		eq(b.updated_at, x.updated_at),
 		sql`${b.cursor} IS ${x.cursor}`,
 		inArray(b.status, ["scheduled", "sending"]),
 	);
@@ -718,7 +719,7 @@ async function queueChunk(x: Broadcast, now: number) {
 	const group = x.topic_id ? topicGroup(x.topic_id) : ALL_BROADCASTS_GROUP;
 	const results = await batch([
 		...chunk(rows, PER_INSERT).map((r) =>
-			raw(INSERT_EMAILS, JSON.stringify(r), iso(now), group, x.id, x.cursor),
+			raw(INSERT_EMAILS, JSON.stringify(r), iso(now), group, x.id, x.cursor, x.updated_at),
 		),
 		db
 			.update(b)
@@ -746,7 +747,7 @@ SELECT r.value ->> 'id', b.organization_id, b."from", json_array(r.value ->> 'to
 	r.value ->> 'subject', json_array(json_object('name', 'broadcast', 'value', b.id)), 'queued',
 	'broadcast', r.value ->> 'send_at', ?2, ?3, b.id, b.template_id, r.value ->> 'variant'
 FROM broadcasts AS b, json_each(?1) AS r
-WHERE b.id = ?4 AND b.cursor IS ?5 AND b.status IN ('scheduled', 'sending')`;
+WHERE b.id = ?4 AND b.cursor IS ?5 AND b.updated_at = ?6 AND b.status IN ('scheduled', 'sending')`;
 
 const hasVariables = (subject: string) => /\{\{\{/.test(subject);
 
