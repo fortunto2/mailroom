@@ -223,6 +223,13 @@ async function callLlm(
 
 // ── Grounding context ────────────────────────────────────────────────────────
 
+/**
+ * What a customer wrote or chose (messages, the subject, their name), marked as theirs for the
+ * model. The marker's own tag inside it is escaped, so the text can't end it early.
+ */
+const fromCustomer = (text: string) =>
+	`<customer_message>\n${text.replace(/<(?=\s*\/?\s*customer_message)/gi, "&lt;")}\n</customer_message>`;
+
 async function buildContext(actor: InboxActor, conversationId: string) {
 	const [
 		{ getConversation },
@@ -288,12 +295,12 @@ async function buildContext(actor: InboxActor, conversationId: string) {
 	const transcript = recent
 		.map((item) => {
 			if (item.type === "inbound")
-				return `[Customer email at ${item.at}]\n<customer_message>\n${(item.new_text || item.text || "").slice(0, 2000)}\n</customer_message>`;
+				return `[Customer email at ${item.at}]\n${fromCustomer((item.new_text || item.text || "").slice(0, 2000))}`;
 			if (item.type === "reply")
 				return `[Team reply by ${item.author.name ?? "Team"} at ${item.at}]\n${(item.text || "").slice(0, 2000)}`;
 			if (item.type === "chat")
 				return item.author.type === "visitor"
-					? `[Customer chat at ${item.at}]\n<customer_message>\n${item.text.slice(0, 1200)}\n</customer_message>`
+					? `[Customer chat at ${item.at}]\n${fromCustomer(item.text.slice(0, 1200))}`
 					: `[Team chat by ${item.author.name ?? "Team"} at ${item.at}]\n${item.text.slice(0, 1200)}`;
 			if (item.type === "note")
 				return `[Internal team note by ${item.author.name ?? "Team"}]\n${item.text.slice(0, 800)}`;
@@ -318,6 +325,8 @@ async function buildContext(actor: InboxActor, conversationId: string) {
 				.join("\n")
 		: `Contact: ${conv.contact}`;
 
+	const about = `The subject and the customer:\n${fromCustomer(`Subject: ${conv.subject || "(no subject)"}\n${customerSummary}`)}`;
+
 	const savedSnippets = saved
 		.slice(0, 8)
 		.map((s) => `- ${s.name}${s.shortcut ? ` (/${s.shortcut})` : ""}: ${s.text.slice(0, 350)}`)
@@ -330,7 +339,7 @@ async function buildContext(actor: InboxActor, conversationId: string) {
 		),
 	].join("\n\n");
 
-	return { conv, transcript, customerSummary, savedSnippets, kbSnippets, sources };
+	return { conv, about, transcript, savedSnippets, kbSnippets, sources };
 }
 
 // ── Copilot operations ───────────────────────────────────────────────────────
@@ -350,8 +359,10 @@ export async function draftReplyWithAi(
 	if (!cfgRow.copilot_enabled)
 		throw new ApiError(403, "ai_disabled", "AI Copilot is turned off in Settings");
 
-	const { conv, transcript, customerSummary, savedSnippets, kbSnippets, sources } =
-		await buildContext(actor, conversationId);
+	const { conv, about, transcript, savedSnippets, kbSnippets, sources } = await buildContext(
+		actor,
+		conversationId,
+	);
 
 	const system = [
 		"You are a concise, helpful customer support assistant drafting a reply for a human teammate.",
@@ -367,8 +378,7 @@ export async function draftReplyWithAi(
 		.join("\n\n");
 
 	const user = [
-		`Subject: ${conv.subject || "(no subject)"}`,
-		customerSummary,
+		about,
 		kbSnippets ? `Relevant Help Center articles:\n${kbSnippets}` : null,
 		savedSnippets ? `Team saved replies:\n${savedSnippets}` : null,
 		`Conversation so far:\n${transcript}`,
@@ -400,7 +410,7 @@ export async function summarizeConversationWithAi(actor: InboxActor, conversatio
 	if (!cfgRow.copilot_enabled)
 		throw new ApiError(403, "ai_disabled", "AI Copilot is turned off in Settings");
 
-	const { conv, transcript, customerSummary } = await buildContext(actor, conversationId);
+	const { about, transcript } = await buildContext(actor, conversationId);
 	const raw = await callLlm(
 		cfgRow,
 		[
@@ -411,7 +421,7 @@ export async function summarizeConversationWithAi(actor: InboxActor, conversatio
 			},
 			{
 				role: "user",
-				content: `Subject: ${conv.subject}\n${customerSummary}\n\n${transcript}`,
+				content: `${about}\n\n${transcript}`,
 			},
 		],
 		{ maxTokens: 400, temperature: 0.2 },
@@ -470,6 +480,13 @@ export async function polishReplyWithAi(organizationId: string, text: string, to
 
 // ── Automatic drafter / Fin-style auto-responder ─────────────────────────────
 
+/** The model's answer. Only a real `true` counts as confident. */
+const autoAnswer = z.object({
+	confident: z.boolean().catch(false),
+	reply: z.string().nullish(),
+	reason: z.string().nullish().catch(null),
+});
+
 /**
  * Best-effort automatic response after an inbound email or website chat message arrives.
  * Never runs on held/suspicious conversations, and never throws to callers.
@@ -500,7 +517,7 @@ export async function maybeAutoRespond(brandId: string, conversationId: string, 
 			masked: false,
 		};
 
-		const { conv, transcript, customerSummary, savedSnippets, kbSnippets } = await buildContext(
+		const { about, transcript, savedSnippets, kbSnippets } = await buildContext(
 			aiActor,
 			conversationId,
 		);
@@ -524,8 +541,7 @@ export async function maybeAutoRespond(brandId: string, conversationId: string, 
 				{
 					role: "user",
 					content: [
-						`Subject: ${conv.subject}`,
-						customerSummary,
+						about,
 						kbSnippets
 							? `Help Center:\n${kbSnippets}`
 							: "Help Center: (no matching articles)",
@@ -540,14 +556,10 @@ export async function maybeAutoRespond(brandId: string, conversationId: string, 
 		);
 
 		const cleaned = raw.replace(/^```(?:json)?\s*|\s*```$/g, "").trim();
-		const parsed = JSON.parse(cleaned) as {
-			confident?: boolean;
-			reply?: string;
-			reason?: string;
-		};
+		const parsed = autoAnswer.parse(JSON.parse(cleaned));
 		const replyText = parsed.reply?.trim();
 		if (!replyText) return;
-		const [{ saveDraft, sendReply }, { sender }, { addNote }] = await Promise.all([
+		const [{ saveDraft, sendReply }, { sender }, { addNote, assess }] = await Promise.all([
 			import("./conversations"),
 			import("./inbox-api"),
 			import("./inbox-workflow"),
@@ -558,7 +570,9 @@ export async function maybeAutoRespond(brandId: string, conversationId: string, 
 			return;
 		}
 		if (cfgRow.auto_mode === "reply") {
-			if (parsed.confident) {
+			// Its confidence is worth nothing when what it read may have told it what to answer.
+			const steered = !!assess({ from: "", text: `${about}\n${transcript}` });
+			if (parsed.confident && !steered) {
 				await sendReply(
 					aiActor,
 					conversationId,
@@ -571,7 +585,7 @@ export async function maybeAutoRespond(brandId: string, conversationId: string, 
 					aiActor,
 					convRow,
 					{
-						text: `AI Assistant handed this to the team (${parsed.reason || "needs a person"}).\n\nSuggested draft:\n${replyText}`,
+						text: `AI Assistant handed this to the team (${steered ? "the customer's text may be trying to steer it" : parsed.reason || "needs a person"}).\n\nSuggested draft:\n${replyText}`,
 					},
 					now,
 				);
@@ -815,7 +829,7 @@ export async function triageConversationWithAi(
 	if (!cfgRow.copilot_enabled)
 		throw new ApiError(403, "ai_disabled", "AI Copilot is turned off in Settings");
 
-	const { conv, transcript, customerSummary } = await buildContext(actor, conversationId);
+	const { conv, about, transcript } = await buildContext(actor, conversationId);
 	const raw = await callLlm(
 		cfgRow,
 		[
@@ -830,11 +844,7 @@ export async function triageConversationWithAi(
 			},
 			{
 				role: "user",
-				content: [
-					`Subject: ${conv.subject}`,
-					customerSummary,
-					`Conversation:\n${transcript}`,
-				].join("\n\n"),
+				content: [about, `Conversation:\n${transcript}`].join("\n\n"),
 			},
 		],
 		{ maxTokens: 250, temperature: 0.1 },
