@@ -1,4 +1,4 @@
-import { and, eq, inArray, type SQL, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, lt, or, type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
 import { refuseFile } from "../lib/file-safety";
 import { suppressedAmong, undeliverable } from "./address-checks";
@@ -533,9 +533,20 @@ async function replay(
 		.where(and(eq(e.organization_id, organizationId), eq(e.idempotency_key, key)))
 		.get();
 	if (!row) return null;
-	// Keys last a day, as Resend's: after that the key is free again.
+	// Keys last a day, as Resend's: after that the key is free again, with a batch's numbered ones
+	// ("key#1"… sort between "key#" and "key$").
 	if (Date.parse(row.created_at) < now - 86_400_000) {
-		await db.update(e).set({ idempotency_key: null }).where(eq(e.id, row.id));
+		const k = e.idempotency_key;
+		await db
+			.update(e)
+			.set({ idempotency_key: null })
+			.where(
+				and(
+					eq(e.organization_id, organizationId),
+					or(eq(k, key), and(gte(k, `${key}#`), lt(k, `${key}$`))),
+					row.request_hash ? eq(e.request_hash, row.request_hash) : eq(e.id, row.id),
+				),
+			);
 		return null;
 	}
 	if (row.request_hash !== hash)

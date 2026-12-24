@@ -1,9 +1,10 @@
 import { env } from "cloudflare:workers";
 import { eq } from "drizzle-orm";
 import { bareAddress, buildMime, encodeAddress, utf8Base64 } from "./aws/mime";
-import { sendRaw } from "./aws/ses";
+import { NoAnswerError, SesError, sendRaw } from "./aws/ses";
 import { db, schema } from "./db";
 import { aws, awsConfigured, cfg } from "./env";
+import { isFinal } from "./errors";
 import { orgContext, tenantSends } from "./org";
 import { createEmails } from "./send";
 
@@ -54,6 +55,33 @@ export async function sendSystemEmail(m: {
 		from: encodeAddress(from),
 		to: [m.to],
 	});
+}
+
+/**
+ * One email to several people. What fails for one doesn't stop the others, and tried again under
+ * the same key (within a day) it goes only to who it didn't reach: an address refused for good, or
+ * one whose provider never answered, isn't asked again. Throws if someone is still to be tried.
+ */
+export async function emailEach(
+	to: string[],
+	key: string,
+	m: { subject: string; text: string; html: string },
+) {
+	const { once } = await import("./inbox-workflow");
+	const { sha256Hex } = await import("./aws/sigv4");
+	let left: unknown;
+	for (const address of new Set(to.map((a) => a.trim().toLowerCase())))
+		await once("system-email", `${key}:${await sha256Hex(address)}`, key, async () => {
+			await sendSystemEmail({ ...m, to: address }).catch((error) => {
+				const refused = error instanceof SesError && !error.transient && !error.credentials;
+				if (!refused && !isFinal(error) && !(error instanceof NoAnswerError)) throw error;
+				console.error("system-email: not sent, and not tried again", key, error);
+			});
+			return { status: 200, body: null };
+		}).catch((error) => {
+			left = error ?? new Error("Not sent");
+		});
+	if (left) throw left;
 }
 
 interface CloudflareEmail {

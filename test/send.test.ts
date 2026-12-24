@@ -184,6 +184,28 @@ describe("sending", () => {
 		expect(aws.sends.length - before).toBe(1);
 	});
 
+	it("frees a batch's key a day later, and leaves another request's alone", async () => {
+		fakeOutside();
+		const org = await seedOrg();
+		const inputs = (...to: string[]) =>
+			to.map((n) =>
+				parseSend({ from: `a@${org.domain}`, to: `${n}@x.test`, subject: "s", text: "t" }),
+			);
+		const key = `day-${uid()}`;
+		const later = { idempotencyKey: key, now: Date.now() + 86_400_000 + 60_000 };
+		const first = await createEmails(org.id, inputs("a", "b", "c"), { idempotencyKey: key });
+		const [other] = await createEmails(org.id, inputs("d"), { idempotencyKey: `${key}#9` });
+		// Reused for a shorter batch, then replayed.
+		const second = await createEmails(org.id, inputs("a", "b"), later);
+		expect(second).toHaveLength(2);
+		for (const s of second) expect(first.map((f) => f.id)).not.toContain(s.id);
+		expect((await createEmails(org.id, inputs("a", "b"), later)).map((s) => s.id)).toEqual(
+			second.map((s) => s.id),
+		);
+		for (const f of first) expect((await emailRow(f.id))?.idempotency_key).toBeNull();
+		expect((await emailRow(other?.id as string))?.idempotency_key).toBe(`${key}#9`);
+	});
+
 	it("queues a batch of 150 and the Dispatcher sends each exactly once", async () => {
 		const aws = fakeOutside();
 		const org = await seedOrg();
@@ -623,6 +645,43 @@ describe("sending", () => {
 			const viaPostmark = await lose("postmark", "api.postmarkapp.com");
 			expect((await emailRow(viaPostmark))?.status).toBe("failed");
 			expect(asked).toHaveLength(1);
+		});
+
+		it("asks Resend again there and then, and nobody else once the brand has changed provider", async () => {
+			const asked: string[] = [];
+			const aws = fakeOutside({
+				extra: (url) => {
+					if (url.host !== "api.resend.com" && url.host !== "api.postmarkapp.com") return;
+					asked.push(url.host);
+					throw new DOMException("The operation timed out", "TimeoutError");
+				},
+			});
+			const org = await seedOrg();
+			const via = (provider: string) =>
+				transports.saveBrandTransport(org.id, {
+					provider,
+					api_key: "key_123456",
+					enabled: true,
+				});
+			await via("resend");
+			const [r] = await createEmails(org.id, [input(org.domain, "z@cliente.test")], {
+				queue: true,
+			});
+			const id = r?.id as string;
+			await alarm();
+			expect(asked).toEqual(Array(3).fill("api.resend.com"));
+			await via("postmark");
+			await due(id);
+			await alarm();
+			await via("ses");
+			await due(id);
+			await alarm();
+			expect(asked).toHaveLength(3);
+			expect(aws.sends).toHaveLength(0);
+			expect(await emailRow(id)).toMatchObject({
+				status: "failed",
+				error: expect.stringMatching(/may have gone/),
+			});
 		});
 
 		it("sends one whose run died before the provider was asked", async () => {

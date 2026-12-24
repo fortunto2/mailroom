@@ -99,6 +99,9 @@ export interface ExternalSendPayload {
 	attachments?: MimeAttachment[];
 }
 
+/** How many times Resend is asked for an answer that got lost. */
+const RESEND_TRIES = 3;
+
 /**
  * If the brand has an active non-SES transport (Resend or Postmark), sends via its HTTP API
  * and returns the provider's message id. Otherwise returns null so the caller uses Amazon SES.
@@ -115,12 +118,11 @@ export async function sendViaExternalTransport(
 	const apiKey = await decryptSecret(row.api_key_encrypted);
 	await o.asking?.();
 	if (row.provider === "resend") {
-		const res = await fetch("https://api.resend.com/emails", {
+		const request = {
 			method: "POST",
 			headers: {
 				authorization: `Bearer ${apiKey}`,
 				"content-type": "application/json",
-				// Asked again within a day after a lost answer, it doesn't send twice.
 				"idempotency-key": o.id,
 			},
 			body: JSON.stringify({
@@ -146,19 +148,32 @@ export async function sendViaExternalTransport(
 						}
 					: {}),
 			}),
-		});
+		};
+		// A lost answer is asked for again here, under the same key and with the same account, so it
+		// doesn't send twice. Never later: by then the brand may send through another provider.
+		let res: Response | null = null;
+		let lost: unknown;
+		for (let n = 0; n < RESEND_TRIES && !res; n++) {
+			if (n) await new Promise((done) => setTimeout(done, 1000));
+			try {
+				res = await fetch("https://api.resend.com/emails", request);
+			} catch (error) {
+				lost = error;
+			}
+		}
+		if (!res) throw new NoAnswerError("Resend", lost);
 		if (!res.ok) {
 			const msg = await res.text().catch(() => res.statusText);
-			// The first try reached it, and this one isn't the same letter any more.
-			if (res.status === 409 && msg.includes("invalid_idempotent_request"))
-				throw new NoAnswerError("Resend");
+			// An earlier try may have gone, whatever this one is told; or it did, as another letter.
+			if (lost || (res.status === 409 && msg.includes("invalid_idempotent_request")))
+				throw new NoAnswerError("Resend", lost);
 			throw new ApiError(
 				502,
 				"transport_error",
 				`Resend HTTP ${res.status}: ${msg.slice(0, 240)}`,
 			);
 		}
-		const data = (await res.json()) as { id?: string };
+		const data = (await res.json().catch(() => ({}))) as { id?: string };
 		return `resend:${data.id ?? crypto.randomUUID()}`;
 	}
 

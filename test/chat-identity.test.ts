@@ -1,3 +1,4 @@
+import { env } from "cloudflare:workers";
 import { eq } from "drizzle-orm";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { notifyTeam, saveChatWidget, setIdentitySecret } from "@/server/chat";
@@ -322,5 +323,34 @@ describe("website chat: telling the team by email", () => {
 		expect(await notifyTeam(t0 + 5 * 60_000, limited)).toBe(0);
 		expect(await notifyTeam(t0 + 6 * 60_000, s)).toBe(1);
 		expect(aws.sends).toHaveLength(1);
+	});
+
+	it("without an inbox sender, tries again only who the notice didn't reach", async () => {
+		const aws = fakeOutside();
+		const { inbox, widget } = await setUp();
+		await saveChatWidget(inbox, { notify: ["ana@cliente.test", "leo@cliente.test"] });
+		await db
+			.update(schema.inboxes)
+			.set({ domain_id: null, reply_from: null })
+			.where(eq(schema.inboxes.id, inbox.id));
+		const vars = env as unknown as { SYSTEM_FROM?: string };
+		vars.SYSTEM_FROM = "Mailroom <no-reply@mailroom-platform.test>";
+		try {
+			const t0 = Date.now();
+			const asked = await call(widget.public_key, "start", {
+				body: { text: "Hello?", page: `${SITE}/`, client_id: uid() },
+			});
+			expect(asked.status).toBe(201);
+			aws.failNext(500, "InternalFailure");
+			expect(await notifyTeam(t0 + 2 * 60_000)).toBe(0);
+			expect(await notifyTeam(t0 + 3 * 60_000)).toBe(1);
+			expect(await notifyTeam(t0 + 4 * 60_000)).toBe(0);
+		} finally {
+			vars.SYSTEM_FROM = "";
+		}
+		expect(aws.sends.map((s) => s.body.Destination)).toEqual([
+			{ ToAddresses: ["leo@cliente.test"] },
+			{ ToAddresses: ["ana@cliente.test"] },
+		]);
 	});
 });
