@@ -88,6 +88,39 @@ describe("A/B tests", () => {
 		);
 	});
 
+	it("waits for the test to go out, then picks among the versions that did", async () => {
+		const { org, b } = await setUp(60);
+		const t0 = Date.parse("2026-11-10T12:00:00Z");
+		const min = 60_000;
+		const at = (m: number) => new Date(t0 + m * min).toISOString();
+		await sendBroadcast(org.id, b.id, null, t0, {
+			ab_test: { subjects: ["Subject B"], metric: "opens", size: 50, wait_minutes: 60 },
+		});
+		await runBroadcasts(t0, b.id);
+		const test = await emailsOf(b.id);
+
+		// The domain is paused: an hour on, nothing went out and nothing is decided.
+		expect(await runBroadcasts(t0 + 61 * min)).toBe(0);
+		expect(await broadcast(b.id)).toMatchObject({
+			status: "testing",
+			test_ends_at: at(121),
+			ab_test: { winner: null },
+		});
+
+		// A's emails all fail and B's go out at 100 minutes: B gets its whole hour, and wins.
+		const e = schema.emails;
+		const ofVersion = (v: number) => and(eq(e.broadcast_id, b.id), eq(e.variant, v));
+		await db.update(e).set({ status: "failed" }).where(ofVersion(0));
+		await db
+			.update(e)
+			.set({ status: "sent", sent_at: at(100) })
+			.where(ofVersion(1));
+		expect(await runBroadcasts(t0 + 121 * min)).toBe(0);
+		expect(await broadcast(b.id)).toMatchObject({ status: "testing", test_ends_at: at(160) });
+		expect(await runBroadcasts(t0 + 160 * min)).toBe(60 - test.length);
+		expect(await broadcast(b.id)).toMatchObject({ status: "sent", ab_test: { winner: 1 } });
+	});
+
 	it("can't be combined with a local-time send", async () => {
 		const { org, b } = await setUp(1);
 		await expect(

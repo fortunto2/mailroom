@@ -780,6 +780,8 @@ export async function variantStats(id: string) {
 			opened: sql<number>`SUM(CASE WHEN ${e.opened_at} IS NOT NULL THEN 1 ELSE 0 END)`,
 			clicked: sql<number>`SUM(CASE WHEN ${e.clicked_at} IS NOT NULL THEN 1 ELSE 0 END)`,
 			total: sql<number>`COUNT(*)`,
+			waiting: sql<number>`SUM(CASE WHEN ${e.sent_at} IS NULL AND ${e.status} IN ('queued', 'scheduled', 'sending') THEN 1 ELSE 0 END)`,
+			last_sent: sql<string | null>`MAX(${e.sent_at})`,
 		})
 		.from(e)
 		.where(and(eq(e.broadcast_id, id), sql`${e.variant} IS NOT NULL`))
@@ -790,6 +792,8 @@ export async function variantStats(id: string) {
 		sent: Number(r.sent),
 		opened: Number(r.opened),
 		clicked: Number(r.clicked),
+		waiting: Number(r.waiting),
+		last_sent: r.last_sent ? Date.parse(r.last_sent) : 0,
 	}));
 }
 
@@ -804,25 +808,24 @@ async function decideTests(now: number) {
 		const ab = x.ab_test;
 		if (!ab) continue;
 		const stats = await variantStats(x.id);
-		// Only the emails each version sent count, and the test's own (not the rest's).
-		let winner = 0;
-		let best = -1;
-		for (let v = 0; v <= ab.subjects.length; v++) {
-			const s = stats.find((r) => r.variant === v);
-			const rate = s?.sent ? (ab.metric === "clicks" ? s.clicked : s.opened) / s.sent : 0;
-			if (rate > best) {
-				best = rate;
-				winner = v;
-			}
-		}
+		// The wait counts from the test's last email out: a paused or warming-up domain holds them.
+		const wait = ab.wait_minutes * 60_000;
+		const ends = Math.max(0, ...stats.map((s) => (s.waiting ? now : s.last_sent) + wait));
+		// Only a version that went out can win.
+		const rate = (s: (typeof stats)[number]) =>
+			(ab.metric === "clicks" ? s.clicked : s.opened) / s.sent;
+		const [best] = stats
+			.filter((s) => s.sent)
+			.sort((p, q) => rate(q) - rate(p) || p.variant - q.variant);
+		const decided = {
+			ab_test: { ...ab, winner: best?.variant ?? 0 },
+			status: "sending" as const,
+			cursor: null,
+			updated_at: iso(now),
+		};
 		await db
 			.update(b)
-			.set({
-				ab_test: { ...ab, winner },
-				status: "sending",
-				cursor: null,
-				updated_at: iso(now),
-			})
+			.set(ends > now ? { test_ends_at: iso(ends) } : decided)
 			.where(and(eq(b.id, x.id), eq(b.status, "testing")));
 	}
 }
