@@ -1,7 +1,8 @@
 /**
  * Test sends of a broadcast or a template, shared by the dashboard and the MCP. Sent to one of the
  * brand's contacts, they carry that contact's names and properties as the real send would;
- * to anyone else, blank names, so each placeholder shows its fallback.
+ * to anyone else, blank names, so each placeholder shows its fallback. Each address gets
+ * an email of its own: nobody sees another's values or address.
  */
 import { fill, htmlToText } from "../lib/template-fill";
 import { type Broadcast, escapeHtml } from "./broadcasts";
@@ -13,19 +14,29 @@ import { applyTemplate } from "./templates";
 
 type Source = SendOptions["source"];
 
-async function sendOne(
+/**
+ * One email per test address, all recorded or none; the first one's id. `make` fills the content
+ * for the first of the addresses it's given.
+ */
+async function sendEach(
 	organizationId: string,
-	input: ReturnType<typeof parseSend>,
+	to: string[],
+	make: (to: string[]) => Promise<ReturnType<typeof parseSend>>,
 	source: Source,
 ) {
-	const brand = await brandForSend(organizationId, [input]);
-	const [r] = await createEmails(brand, [input], {
+	// The list as a whole is checked first: 1 to 50 valid addresses.
+	await make(to);
+	const inputs = [];
+	for (const address of new Set(to)) inputs.push(await make([address]));
+	const brand = await brandForSend(organizationId, inputs);
+	const results = await createEmails(brand, inputs, {
 		source,
 		kick: kickDispatcher,
 		gate: rateGate,
 	});
-	if (r?.error) throw r.error;
-	return r?.id ?? null;
+	const refused = results.find((r) => r.error);
+	if (refused) throw refused.error;
+	return results[0]?.id ?? null;
 }
 
 /** The saved broadcast to test addresses, subject prefixed [Test]. */
@@ -35,6 +46,10 @@ export async function sendBroadcastTest(
 	to: string[],
 	source: Source,
 ) {
+	return sendEach(organizationId, to, (one) => broadcastTest(x, one), source);
+}
+
+async function broadcastTest(x: Broadcast, to: string[]) {
 	const contact = await contactValuesAt(x.organization_id, to[0] ?? "");
 	const values: Record<string, string | number> = {
 		FIRST_NAME: "",
@@ -53,7 +68,7 @@ export async function sendBroadcastTest(
 		Object.entries(values).map(([k, v]) => [k, typeof v === "string" ? escapeHtml(v) : v]),
 	);
 	const html = x.html ? fill(x.html, escaped) : undefined;
-	const input = parseSend({
+	return parseSend({
 		brand: x.organization_id,
 		from: x.from,
 		to,
@@ -62,7 +77,6 @@ export async function sendBroadcastTest(
 		html,
 		text: x.text ? fill(x.text, values) : html ? htmlToText(html) : undefined,
 	});
-	return sendOne(organizationId, input, source);
 }
 
 /** The published template to test addresses, with the variables given (else their fallbacks). */
@@ -76,20 +90,22 @@ export async function sendTemplateTest(
 	},
 	source: Source,
 ) {
-	const withValues = async (contact: Record<string, string | number>) =>
+	const withValues = async (to: string[], contact: Record<string, string | number>) =>
 		parseSend(
 			await applyTemplate(organizationId, {
-				to: o.to,
+				to,
 				...(o.from?.trim() ? { from: o.from.trim() } : {}),
 				template: { id: o.template, variables: { ...contact, ...o.variables } },
 			}),
 		);
-	let input = await withValues({});
-	// The brand comes from the From, so the contact is looked up once it's known.
-	const contact = await contactValuesAt(
-		await brandForSend(organizationId, [input]),
-		o.to[0] ?? "",
-	);
-	if (contact) input = await withValues(contact);
-	return sendOne(organizationId, input, source);
+	const make = async (to: string[]) => {
+		const input = await withValues(to, {});
+		// The brand comes from the From, so the contact is looked up once it's known.
+		const contact = await contactValuesAt(
+			await brandForSend(organizationId, [input]),
+			to[0] ?? "",
+		);
+		return contact ? withValues(to, contact) : input;
+	};
+	return sendEach(organizationId, o.to, make, source);
 }
