@@ -27,7 +27,7 @@ import {
 import { chunk, db, schema } from "./db";
 import type { ChatAttachment } from "./db/schema";
 import { baseUrl, cfg } from "./env";
-import { ApiError, notFound, validation } from "./errors";
+import { ApiError, isFinal, notFound, validation } from "./errors";
 import { sign } from "./inbound";
 import { checkSendLists, type Inbox, type InboxActor, logInbox, need } from "./inboxes";
 import { appLink } from "./org-handles";
@@ -2490,8 +2490,8 @@ export async function notifyTeam(now = Date.now(), sender?: ChatSender) {
 			sent++;
 		} catch (error) {
 			console.error("chat: team not notified", id, error);
-			// Kept for the next minute, for an hour; then let go.
-			if (Date.parse(lines[0]?.created_at ?? "") < now - 3_600_000) await done();
+			// Kept for the next minute, for an hour; let go then, or once it's refused for good.
+			if (isFinal(error) || (lines[0]?.created_at ?? "") < iso(now - 3_600_000)) await done();
 		}
 	}
 	return sent;

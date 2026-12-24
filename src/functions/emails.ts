@@ -12,6 +12,7 @@ import {
 	dailyStats,
 	emailEvents,
 	getEmail,
+	inlineImagesOf,
 	inScope,
 	listEmails,
 	recentTags,
@@ -21,13 +22,7 @@ import {
 	summarizeEmails,
 } from "@/server/queries";
 import { requestOfEmail } from "@/server/request-logs";
-import {
-	brandForSend,
-	createEmails,
-	inlineImagesOf,
-	parseSend,
-	storedContent,
-} from "@/server/send";
+import { brandForSend, createEmails, parseSend, storedContent } from "@/server/send";
 import { iso } from "@/server/time";
 
 const asResponse = (error: unknown): never => {

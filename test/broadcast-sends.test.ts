@@ -1,9 +1,10 @@
-import { env } from "cloudflare:test";
-import { and, eq, sql } from "drizzle-orm";
+import { env, runInDurableObject } from "cloudflare:test";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { localSpan, zonedInstant } from "@/lib/zoned";
 import { broadcastReport } from "@/server/broadcast-report";
 import {
+	cancelBroadcast,
 	createBroadcast,
 	duplicateBroadcast,
 	resendBroadcast,
@@ -11,17 +12,26 @@ import {
 	sendBroadcast,
 	variantStats,
 } from "@/server/broadcasts";
-import { createProperty, createSegment, upsertContact } from "@/server/contacts";
+import {
+	createProperty,
+	createSegment,
+	createTopic,
+	updateContact,
+	upsertContact,
+} from "@/server/contacts";
 import { db, schema } from "@/server/db";
+import type { Dispatcher } from "@/server/dispatcher";
+import { addSuppression } from "@/server/suppressions";
 import { learnTimezone } from "@/server/tracking";
+import { handleUnsubscribePage, unsubscribeToken } from "@/server/unsubscribes";
 import { fakeOutside, seedOrg } from "./helpers";
 
 beforeEach(async () => {
 	await db.delete(schema.emails);
 });
 
-async function setUp(n: number) {
-	fakeOutside();
+async function setUp(n: number, topic?: string) {
+	const aws = fakeOutside();
 	const org = await seedOrg();
 	const seg = await createSegment(org.id, { name: "All" });
 	for (let i = 0; i < n; i++)
@@ -32,11 +42,12 @@ async function setUp(n: number) {
 	const b = await createBroadcast(org.id, org.id, {
 		name: "News",
 		segment_id: seg.id,
+		topic_id: topic ? (await createTopic(org.id, { name: topic })).id : null,
 		from: `Hotel <news@${org.domain}>`,
 		subject: "Subject A",
 		html: "<p>Hi</p>",
 	});
-	return { org, seg, b };
+	return { aws, org, seg, b };
 }
 
 const emailsOf = (id: string) =>
@@ -512,5 +523,130 @@ describe("broadcast reports", () => {
 			["12", 0],
 		]);
 		expect(r.apps.map((a) => a.name).sort()).toEqual(["Apple Mail (iPhone)", "Gmail"]);
+	});
+});
+
+describe("a queued broadcast on its way out", () => {
+	const dispatch = () =>
+		runInDurableObject(env.DISPATCHER.get(env.DISPATCHER.idFromName("dispatcher")), (o) =>
+			(o as Dispatcher).alarm(),
+		);
+
+	/** Queued for a local time days away: nothing goes until `makeDue`. */
+	async function setUpQueued(n: number, topic?: string) {
+		const s = await setUp(n, topic);
+		const local_time = new Date(Date.now() + 3 * 86_400_000).toISOString().slice(0, 16);
+		const x = await sendBroadcast(s.org.id, s.b.id, null, Date.now(), { local_time });
+		expect(await runBroadcasts(Date.parse(x.scheduled_at as string), x.id)).toBe(n);
+		return s;
+	}
+
+	/** Who this organization's emails went to (a run may still be sending another test's). */
+	const sentBy = (s: Awaited<ReturnType<typeof setUp>>) =>
+		s.aws.sends
+			.filter((x) => String(x.body.FromEmailAddress).includes(s.org.domain))
+			.map((x) => (x.body.Destination as { ToAddresses: string[] }).ToAddresses[0]);
+
+	/** The local time has come for these contacts (at once, so one run claims them all). */
+	const makeDue = (...contacts: number[]) =>
+		db
+			.update(schema.emails)
+			.set({ send_at: new Date(Date.now() - 1000).toISOString() })
+			.where(
+				inArray(
+					schema.emails.recipient,
+					contacts.map((i) => `c00${i}@guest.test`),
+				),
+			);
+
+	it("stops at a cancel that comes while the run that claimed it is sending", async () => {
+		const s = await setUpQueued(4);
+		// Three are claimed together; the fourth still waits for its time.
+		await makeDue(0, 1, 2);
+		const outside = vi.mocked(fetch).getMockImplementation() as typeof fetch;
+		vi.mocked(fetch).mockImplementation(async (...a) => {
+			const res = await outside(...a);
+			if (sentBy(s).length === 1) await cancelBroadcast(s.org.id, s.b.id);
+			return res;
+		});
+		await dispatch();
+		expect(sentBy(s)).toHaveLength(1);
+		const statuses = (await emailsOf(s.b.id)).map((e) => e.status).sort();
+		expect(statuses).toEqual(["canceled", "canceled", "canceled", "sent"]);
+	});
+
+	it("skips who unsubscribed, left the topic or was suppressed after it was queued", async () => {
+		const s = await setUpQueued(4, "Offers");
+		const queued = new Map((await emailsOf(s.b.id)).map((e) => [e.to[0], e]));
+		const first = queued.get("c000@guest.test");
+		expect(first?.unsubscribe_group).toMatch(/^topic:/);
+		// One uses its email's link (the topic), one leaves every broadcast, one is suppressed.
+		const token = await unsubscribeToken(first?.id as string, "c000@guest.test");
+		const left = await handleUnsubscribePage(
+			new Request(`https://mailroom.test/unsubscribe?t=${encodeURIComponent(token)}`, {
+				method: "POST",
+				body: new URLSearchParams({ "List-Unsubscribe": "One-Click" }),
+			}),
+		);
+		expect(left.status).toBe(200);
+		await updateContact(s.org.id, "c001@guest.test", { unsubscribed: true });
+		await addSuppression(s.org.id, "c002@guest.test");
+		await makeDue(0, 1, 2, 3);
+		await dispatch();
+		expect(sentBy(s)).toEqual(["c003@guest.test"]);
+		const after = (await emailsOf(s.b.id)).map((e) => [e.to[0], e.status, e.error]);
+		expect(after.sort()).toEqual([
+			[
+				"c000@guest.test",
+				"suppressed",
+				`c000@guest.test: unsubscribed (${first?.unsubscribe_group})`,
+			],
+			["c001@guest.test", "suppressed", "c001@guest.test: unsubscribed (broadcasts)"],
+			["c002@guest.test", "suppressed", "c002@guest.test: suppressed (manual)"],
+			["c003@guest.test", "sent", null],
+		]);
+	});
+
+	it("counts and reports a late suppression even if the database fails halfway", async () => {
+		const s = await setUpQueued(1);
+		const hook = `wh_${s.org.id}`;
+		await db.insert(schema.webhooks).values({
+			id: hook,
+			organization_id: s.org.id,
+			url: "https://hooks.test/in",
+			secret: "whsec_dGVzdA==",
+			events: ["email.suppressed"],
+			created_at: new Date().toISOString(),
+		});
+		await addSuppression(s.org.id, "c000@guest.test");
+		const counted = async () =>
+			(
+				await db
+					.select({ n: schema.dailyStats.suppressed })
+					.from(schema.dailyStats)
+					.where(eq(schema.dailyStats.organization_id, s.org.id))
+			).reduce((n, r) => n + r.n, 0);
+		const told = () =>
+			db
+				.select()
+				.from(schema.webhookDeliveries)
+				.where(eq(schema.webhookDeliveries.webhook_id, hook));
+		await db.run(
+			sql`CREATE TRIGGER no_stats BEFORE INSERT ON daily_stats BEGIN SELECT RAISE(ABORT, 'database down'); END`,
+		);
+		try {
+			await makeDue(0);
+			await dispatch();
+		} finally {
+			await db.run(sql`DROP TRIGGER no_stats`);
+		}
+		expect((await emailsOf(s.b.id))[0]?.status).toBe("queued");
+		expect(await told()).toHaveLength(0);
+		await makeDue(0);
+		await dispatch();
+		expect((await emailsOf(s.b.id))[0]?.status).toBe("suppressed");
+		expect(await counted()).toBe(1);
+		expect(await told()).toHaveLength(1);
+		expect(sentBy(s)).toEqual([]);
 	});
 });

@@ -15,8 +15,8 @@ import {
 import { type EmailFilterValue, NOT_DELIVERED } from "../lib/email-status";
 import { maskedSearch } from "../lib/permissions";
 import { domainsOf, KNOWN_DOMAINS, type Provider } from "../lib/providers";
-import { db, schema } from "./db";
-import type { EmailStatus } from "./db/schema";
+import { chunk, db, schema } from "./db";
+import type { AttachmentInfo, EmailStatus } from "./db/schema";
 import { dayRange, iso, lastDays } from "./time";
 
 /** Reads shared by the API and the dashboard. */
@@ -524,4 +524,39 @@ export async function statsByProvider(scope: Scope, days: number, now = Date.now
 			};
 		})
 		.sort((a, b) => b.sent - a.sent);
+}
+
+/** An email's kept inline images as data: URLs by cid, for the dashboard's preview. */
+export async function inlineImagesOf(
+	organizationId: string,
+	attachments: AttachmentInfo[],
+): Promise<Record<string, string>> {
+	const wanted = attachments.filter((a) => a.content_id && a.image);
+	if (!wanted.length) return {};
+	const hashes = [...new Set(wanted.map((a) => a.image as string))];
+	const rows = [];
+	for (const part of chunk(hashes)) {
+		const found = await db
+			.select()
+			.from(schema.inlineImages)
+			.where(
+				and(
+					eq(schema.inlineImages.organization_id, organizationId),
+					inArray(schema.inlineImages.hash, part),
+				),
+			);
+		rows.push(...found);
+	}
+	const byHash = new Map(
+		rows.map((r) => [
+			r.hash,
+			`data:${r.content_type};base64,${Buffer.from(r.bytes as unknown as ArrayBuffer).toString("base64")}`,
+		]),
+	);
+	const out: Record<string, string> = {};
+	for (const a of wanted) {
+		const url = byHash.get(a.image as string);
+		if (url) out[(a.content_id as string).replace(/^<|>$/g, "")] = url;
+	}
+	return out;
 }

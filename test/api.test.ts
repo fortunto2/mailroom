@@ -4,6 +4,7 @@ import { handleApi } from "@/server/api";
 import { createKey } from "@/server/api-keys";
 import { db, schema } from "@/server/db";
 import { requestOfEmail, settleRequestLogs } from "@/server/request-logs";
+import { addSuppression } from "@/server/suppressions";
 import { fakeOutside, seedOrg } from "./helpers";
 
 // Request logs are written after the answer (setup.ts waits for them); the runner's own
@@ -227,6 +228,73 @@ describe("API", () => {
 		const list = await call(org.token, "GET", "/emails");
 		expect(list.status).toBe(401);
 		expect(await list.json()).toMatchObject({ name: "restricted_api_key" });
+	});
+
+	it("answers a retried request with the refusal its email got, not as accepted", async () => {
+		const aws = fakeOutside();
+		const org = await orgWithKey();
+		const send = async (key: string) => {
+			const res = await call(
+				org.token,
+				"POST",
+				"/emails",
+				{
+					from: `x@${org.domain}`,
+					to: "c@cliente.test",
+					subject: "Application",
+					text: "t",
+				},
+				{ "idempotency-key": key },
+			);
+			return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+		};
+		aws.failNext(400, "MessageRejected");
+		const refused = await send("form-1");
+		expect(refused.status).toBe(422);
+		const again = await send("form-1");
+		expect(again.status).toBe(422);
+		expect(again.body).toMatchObject({ id: refused.body.id, message: refused.body.message });
+
+		// Put off, not refused: accepted, until its tries run out.
+		aws.failNext(500, "InternalFailure");
+		const waiting = await send("form-2");
+		expect(waiting.status).toBe(200);
+		expect(await send("form-2")).toEqual(waiting);
+		await db
+			.update(schema.emails)
+			.set({ status: "failed", error: "SES is down" })
+			.where(eq(schema.emails.id, waiting.body.id as string));
+		expect(await send("form-2")).toMatchObject({
+			status: 422,
+			body: { id: waiting.body.id, message: "SES is down" },
+		});
+		expect(aws.sends).toHaveLength(0);
+	});
+
+	it("says at once that an email failed, and which was only suppressed", async () => {
+		const aws = fakeOutside({ deadDomains: ["no-existe.test"] });
+		const org = await orgWithKey();
+		await addSuppression(org.id, "left@cliente.test");
+		const send = async (to: string, key: string) => {
+			const res = await call(
+				org.token,
+				"POST",
+				"/emails",
+				{ from: `x@${org.domain}`, to, subject: "Application", text: "t" },
+				{ "idempotency-key": key },
+			);
+			return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+		};
+		const dead = await send("a@no-existe.test", "dead-1");
+		expect(dead).toMatchObject({
+			status: 422,
+			body: { id: expect.any(String), message: expect.stringContaining("a@no-existe.test") },
+		});
+		expect(await send("a@no-existe.test", "dead-1")).toEqual(dead);
+		const suppressed = { status: 200, body: { id: expect.any(String), status: "suppressed" } };
+		expect(await send("left@cliente.test", "left-1")).toEqual(suppressed);
+		expect(await send("left@cliente.test", "left-1")).toEqual(suppressed);
+		expect(aws.sends).toHaveLength(0);
 	});
 
 	it("takes a batch of 100 with one Idempotency-Key and answers the same ids again", async () => {

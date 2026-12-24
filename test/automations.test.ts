@@ -104,6 +104,36 @@ describe("automations", () => {
 		expect(runs.body.counts).toMatchObject({ exited: 1, active: 0 });
 	});
 
+	it("goes on with the steps after an email whose address takes none, and sends it once", async () => {
+		const org = await setUp();
+		fakeOutside({ deadDomains: ["no-existe.test"] });
+		const made = await call(org.token, "POST", "/automations", {
+			name: "Welcome",
+			trigger: { type: "contact.created", segment_id: org.seg },
+			steps: [
+				{ type: "send", template_id: "welcome" },
+				{ type: "email", from: `a@${org.domain}`, subject: "Second", body: "Hi" },
+				{ type: "wait", days: 1 },
+			],
+			status: "active",
+		});
+		expect(made.status).toBe(201);
+		for (const email of ["dead@no-existe.test", "ana@guest.test"])
+			await call(org.token, "POST", "/contacts", { email, segments: [org.seg] });
+		const now = Date.now();
+		expect(await runAutomations(now)).toBe(2);
+		const statuses = async (to: string) => (await emailsTo(to)).map((e) => e.status);
+		expect(await statuses("dead@no-existe.test")).toEqual(["failed", "failed"]);
+		// Whether the Dispatcher has got to them yet doesn't matter here.
+		const ana = await statuses("ana@guest.test");
+		expect(ana).toHaveLength(2);
+		expect(ana).not.toContain("failed");
+		await runAutomations(now + 86_400_000 + 60_000);
+		expect(await statuses("dead@no-existe.test")).toHaveLength(2);
+		const runs = await call(org.token, "GET", `/automations/${made.body.id}/runs`);
+		expect(runs.body.counts).toMatchObject({ done: 2, failed: 0 });
+	});
+
 	it("starts on an app's event, with its data in the email, as often as it comes", async () => {
 		const org = await setUp();
 		await call(org.token, "POST", "/automations", {

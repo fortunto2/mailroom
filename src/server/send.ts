@@ -3,12 +3,13 @@ import { z } from "zod";
 import { refuseFile } from "../lib/file-safety";
 import { suppressedAmong, undeliverable } from "./address-checks";
 import { bareAddress, buildMime, encodeAddress, utf8Base64 } from "./aws/mime";
-import { SesError, sendRaw } from "./aws/ses";
+import { NoAnswerError, SesError, sendRaw } from "./aws/ses";
 import { sha256Hex } from "./aws/sigv4";
 import { credentialsRefused, credentialsWorked } from "./aws-health";
 import { brandIds, brandIn } from "./brands";
 import { bump } from "./counters";
 import { batch, chunk, db, schema } from "./db";
+import { retrying } from "./db/retry";
 import type { AttachmentInfo, EmailStatus } from "./db/schema";
 import { ApiError, validation } from "./errors";
 import { firewallBlocks, getFirewall, RULE_LABEL } from "./firewall";
@@ -123,7 +124,7 @@ export function parseSend(body: unknown, where = ""): Parsed {
 /** Total recipients per email (SES takes 50). */
 const MAX_RECIPIENTS = 50;
 /** A queued email's stored payload (with its attachments) at most, compressed. */
-const MAX_QUEUED_BYTES = 1_500_000;
+export const MAX_QUEUED_BYTES = 1_500_000;
 /** Scheduling is up to 30 days ahead (as Resend). */
 const MAX_SCHEDULE_MS = 30 * 86_400_000;
 
@@ -502,8 +503,29 @@ async function record(prepared: Prepared[], guards: QueueGuard[] = []) {
 		if (results[start + i]?.results.length) throw guard.error;
 }
 
-/** Idempotency: the email already recorded under this key, if the request is the same. */
-async function replay(organizationId: string, key: string, hash: string, now: number) {
+/** An email as its record has it: a failed one carries why, so nobody takes it for accepted. */
+const resultOf = (r: { id: string; status: EmailStatus; error?: string | null }): SendResult => ({
+	id: r.id,
+	status: r.status,
+	...(r.status === "failed"
+		? { error: new ApiError(422, "send_failed", r.error ?? "The email wasn't sent") }
+		: {}),
+});
+
+/** A request's emails each have a key: the first the request's own, the others numbered. */
+const keyOf = (key: string, i: number) => (i === 0 ? key : `${key}#${i}`);
+
+/**
+ * Idempotency: what became of the emails already recorded under this key, if the request is the
+ * same.
+ */
+async function replay(
+	organizationId: string,
+	key: string,
+	hash: string,
+	count: number,
+	now: number,
+): Promise<SendResult[] | null> {
 	const e = schema.emails;
 	const row = await db
 		.select({ id: e.id, request_hash: e.request_hash, created_at: e.created_at })
@@ -522,7 +544,23 @@ async function replay(organizationId: string, key: string, hash: string, now: nu
 			"invalid_idempotent_request",
 			"This Idempotency-Key was used with another request",
 		);
-	return row.id;
+	const keys = Array.from({ length: count }, (_, i) => keyOf(key, i));
+	const rows = [];
+	for (const part of chunk(keys))
+		rows.push(
+			...(await db
+				.select({ id: e.id, status: e.status, error: e.error, key: e.idempotency_key })
+				.from(e)
+				.where(
+					and(eq(e.organization_id, organizationId), inArray(e.idempotency_key, part)),
+				)),
+		);
+	const byKey = new Map(rows.map((r) => [r.key, r]));
+	return keys.map((k) => {
+		const r = byKey.get(k);
+		if (!r) return { id: row.id, status: "queued" };
+		return resultOf(r);
+	});
 }
 
 /** A value SES accepts as a tag (letters, numbers, _ and -). */
@@ -533,7 +571,8 @@ export async function deliver(
 	ctx: OrgContext,
 	row: typeof schema.emails.$inferSelect,
 	content: StoredContent,
-	o: { gate?: (brandId: string) => Promise<void> } = {},
+	/** `asking` runs right before the provider is asked: whatever fails earlier, nothing went. */
+	o: { gate?: (brandId: string) => Promise<void>; asking?: () => Promise<void> } = {},
 ): Promise<string> {
 	const { to, cc, bcc } = recipientsOf(row);
 	// The one-click link is the first recipient's: send one email per address with a group.
@@ -570,29 +609,30 @@ export async function deliver(
 		html: body.html,
 		text: body.text,
 		headers: body.headers,
-		attachments: body.attachments?.map((a) => ({
-			filename: a.filename,
-			content: a.content,
-			contentType: a.contentType,
-			contentId: a.contentId,
-		})),
+		attachments: body.attachments,
 	});
 	await o.gate?.(ctx.id);
 	// Optional pluggable transport (Resend / Postmark starter fallback) when enabled for this brand.
 	const { sendViaExternalTransport } = await import("./transports");
-	const externalId = await sendViaExternalTransport(ctx.id, {
-		from: row.from,
-		to,
-		cc,
-		bcc,
-		reply_to: row.reply_to ?? undefined,
-		subject: row.subject,
-		html: body.html,
-		text: body.text,
-		headers: body.headers,
-	});
+	const externalId = await sendViaExternalTransport(
+		ctx.id,
+		{
+			from: row.from,
+			to,
+			cc,
+			bcc,
+			reply_to: row.reply_to ?? undefined,
+			subject: row.subject,
+			// The same html, text, headers and attachments the MIME above has: a provider that takes
+			// the email takes all of it.
+			...body,
+		},
+		{ id: row.id, asking: o.asking },
+	);
 	if (externalId) return externalId;
-	const messageId = await sendRaw(await awsFor(ctx.id), {
+	const aws = await awsFor(ctx.id);
+	await o.asking?.();
+	const messageId = await sendRaw(aws, {
 		raw: utf8Base64(raw),
 		from: encodeAddress(row.from),
 		to: to.map(bareAddress),
@@ -791,43 +831,14 @@ export async function createEmails(
 		);
 	const hash = o.idempotencyKey ? await sha256Hex(JSON.stringify(inputs)) : null;
 	if (o.idempotencyKey && hash) {
-		const first = await replay(organizationId, o.idempotencyKey, hash, now);
-		if (first) {
-			const keys = inputs.map((_, i) =>
-				i === 0 ? (o.idempotencyKey as string) : `${o.idempotencyKey}#${i}`,
-			);
-			const rows: { id: string; status: EmailStatus; key: string | null }[] = [];
-			// D1 takes up to 100 parameters a statement.
-			for (let i = 0; i < keys.length; i += 90)
-				rows.push(
-					...(await db
-						.select({
-							id: schema.emails.id,
-							status: schema.emails.status,
-							key: schema.emails.idempotency_key,
-						})
-						.from(schema.emails)
-						.where(
-							and(
-								eq(schema.emails.organization_id, organizationId),
-								inArray(schema.emails.idempotency_key, keys.slice(i, i + 90)),
-							),
-						)),
-				);
-			const byKey = new Map(rows.map((r) => [r.key, r]));
-			return inputs.map((_, i) => {
-				const r = byKey.get(
-					i === 0 ? (o.idempotencyKey as string) : `${o.idempotencyKey}#${i}`,
-				);
-				return { id: r?.id ?? first, status: r?.status ?? "queued" };
-			});
-		}
+		const first = await replay(organizationId, o.idempotencyKey, hash, inputs.length, now);
+		if (first) return first;
 	}
 	const prepared: Prepared[] = [];
 	for (const [i, input] of inputs.entries()) {
 		const p = await prepare(ctx, input, { ...o, now, queue: o.queue || inputs.length > 1 });
 		if (o.idempotencyKey) {
-			p.row.idempotency_key = i === 0 ? o.idempotencyKey : `${o.idempotencyKey}#${i}`;
+			p.row.idempotency_key = keyOf(o.idempotencyKey, i);
 			p.row.request_hash = hash;
 		}
 		prepared.push(p);
@@ -852,8 +863,8 @@ export async function createEmails(
 	} catch (error) {
 		// Two requests with the same key at once: the other one recorded it.
 		if (o.idempotencyKey && /UNIQUE/.test(String(error)) && hash) {
-			const first = await replay(organizationId, o.idempotencyKey, hash, now);
-			if (first) return [{ id: first, status: "queued" }];
+			const first = await replay(organizationId, o.idempotencyKey, hash, inputs.length, now);
+			if (first) return first;
 		}
 		throw error;
 	}
@@ -870,7 +881,7 @@ export async function createEmails(
 				{ reason: row.error },
 				now,
 			);
-			results.push({ id: row.id, status: row.status });
+			results.push(resultOf(row));
 			continue;
 		}
 		if (row.status !== "sending") {
@@ -887,14 +898,24 @@ export async function createEmails(
 				{ ...p.content, attachments: p.files },
 				o,
 			);
-			await markSent(row.id, messageId, Date.now());
+			// It's gone, whatever the database says: the Dispatcher records what couldn't be.
+			await retrying(() => markSent(row.id, messageId)).catch(async (error) => {
+				console.error("send: sent, but not recorded yet", row.id, error);
+				await (await import("./dispatcher")).noteSent(row.id, messageId);
+			});
 			results.push({ id: row.id, status: "sent" });
-		} catch (error) {
-			const outcome = await markRefused(
-				{ id: row.id, organization_id: organizationId, attempts: 0 },
-				error,
-				now,
-			);
+		} catch (refused) {
+			// It may have gone: the Dispatcher fails it unless SES's event says it did.
+			if (refused instanceof NoAnswerError) {
+				await (await import("./dispatcher")).noteSent(row.id, "");
+				results.push({ id: row.id, status: "sending" });
+				continue;
+			}
+			// The record of an immediate send has no attachments: kept now, for the retry (or, too
+			// large to keep, the refusal is final).
+			const { keepForRetry } = await import("./dispatcher");
+			const error = await keepForRetry(p, refused);
+			const outcome = await markRefused({ ...row, attempts: 0 }, error, now);
 			if (outcome === "retry") {
 				// Transient SES blip (timeout, 5xx, throttling): queued for Dispatcher retry, not a Sentry error.
 				console.warn("send: SES transient refusal, queued for retry", row.id, error);
@@ -947,41 +968,6 @@ export async function storedContent(emailId: string) {
 	};
 }
 
-/** An email's kept inline images as data: URLs by cid, for the dashboard's preview. */
-export async function inlineImagesOf(
-	organizationId: string,
-	attachments: AttachmentInfo[],
-): Promise<Record<string, string>> {
-	const wanted = attachments.filter((a) => a.content_id && a.image);
-	if (!wanted.length) return {};
-	const hashes = [...new Set(wanted.map((a) => a.image as string))];
-	const rows = [];
-	for (const part of chunk(hashes)) {
-		const found = await db
-			.select()
-			.from(schema.inlineImages)
-			.where(
-				and(
-					eq(schema.inlineImages.organization_id, organizationId),
-					inArray(schema.inlineImages.hash, part),
-				),
-			);
-		rows.push(...found);
-	}
-	const byHash = new Map(
-		rows.map((r) => [
-			r.hash,
-			`data:${r.content_type};base64,${Buffer.from(r.bytes as unknown as ArrayBuffer).toString("base64")}`,
-		]),
-	);
-	const out: Record<string, string> = {};
-	for (const a of wanted) {
-		const url = byHash.get(a.image as string);
-		if (url) out[(a.content_id as string).replace(/^<|>$/g, "")] = url;
-	}
-	return out;
-}
-
 /** The stored content of several emails in one query (the Dispatcher's run). */
 export async function storedContents(emailIds: string[]) {
 	const out = new Map<string, NonNullable<Awaited<ReturnType<typeof storedContent>>>>();
@@ -991,11 +977,12 @@ export async function storedContents(emailIds: string[]) {
 			.select()
 			.from(schema.emailBodies)
 			.where(inArray(schema.emailBodies.email_id, part));
-		for (const row of rows)
-			out.set(row.email_id, {
-				content: await gunzipJson<StoredContent>(row.content as unknown as ArrayBuffer),
-				attachments: row.attachments ?? [],
-			});
+		for (const row of rows) {
+			const bytes = row.content as unknown as ArrayBuffer;
+			// One that can't be read is left out: it's as good as gone, and the others aren't.
+			const content = await gunzipJson<StoredContent>(bytes).catch(() => null);
+			if (content) out.set(row.email_id, { content, attachments: row.attachments ?? [] });
+		}
 	}
 	return out;
 }

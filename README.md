@@ -683,7 +683,7 @@ curl https://<your url>/api/emails \
 
 | Method | Path | |
 | --- | --- | --- |
-| POST | `/api/emails` | Send now, or at `scheduled_at` (up to 30 days ahead). `Idempotency-Key` supported (24 h). |
+| POST | `/api/emails` | Send now, or at `scheduled_at` (up to 30 days ahead). `Idempotency-Key` supported (24 h): a retry gets the same email. Answers `{ id, status }`; `suppressed` means nobody was left to send it to, and an email that failed answers 422 with its `id`. |
 | POST | `/api/emails/batch` | Up to 100 emails, queued and sent at the account's rate. |
 | GET | `/api/emails/receiving`, `/api/emails/receiving/:id` | Received emails (search, domain, cursor); one with its `html`, `text`, `headers` and SES's spam, virus, SPF, DKIM and DMARC verdicts. |
 | POST | `/api/emails/check` | Checks `subject`, `html`, `text` (and `marketing`) for what inboxes hold against an email; answers `findings` (warnings and notes) without sending. |

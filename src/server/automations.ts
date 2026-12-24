@@ -1137,7 +1137,7 @@ async function sendStep(
 		queue: true,
 		kick: kickDispatcher,
 	});
-	if (res?.error) throw res.error;
+	// Failed (its address takes no email), the email says why: the steps after it still run.
 	return res?.id ?? null;
 }
 
@@ -1657,7 +1657,7 @@ async function emailStep(
 		queue: true,
 		kick: kickDispatcher,
 	});
-	if (res?.error) throw res.error;
+	// Failed (its address takes no email), the email says why: the steps after it still run.
 	return res?.id ?? null;
 }
 

@@ -51,6 +51,18 @@ export class SesError extends Error {
 	}
 }
 
+/**
+ * An email's provider was asked and no answer came back (a timeout, a dropped connection): it may
+ * have gone, so it's never sent again on its own.
+ */
+export class NoAnswerError extends Error {
+	constructor(provider: string, cause?: unknown) {
+		const why = cause instanceof Error ? ` (${cause.message})` : "";
+		super(`${provider} didn't answer${why}: it may have gone, check the events`, { cause });
+		this.name = "NoAnswerError";
+	}
+}
+
 /** Waits for throttled calls (the account's rate per second), with jitter. */
 const THROTTLE_WAITS_MS = [300, 1000, 2500];
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -142,7 +154,7 @@ export interface RawSend {
 	tags?: { name: string; value: string }[];
 }
 
-/** Sends one raw message; SES's message id. Fails fast at 20s so callers get a queued retry before typical 30s client timeouts. */
+/** Sends one raw message; SES's message id. Fails fast at 20s, before typical 30s client timeouts. */
 export async function sendRaw(aws: AwsConfig, m: RawSend): Promise<string> {
 	const res = await sesCall<{ MessageId?: string }>(
 		aws,
@@ -163,8 +175,10 @@ export async function sendRaw(aws: AwsConfig, m: RawSend): Promise<string> {
 				: {}),
 		},
 		20_000,
-	);
-	if (!res.MessageId) throw new SesError(500, "NoMessageId", "SES returned no message id");
+	).catch((error) => {
+		throw error instanceof SesError ? error : new NoAnswerError("SES", error);
+	});
+	if (!res.MessageId) throw new NoAnswerError("SES");
 	return res.MessageId;
 }
 
