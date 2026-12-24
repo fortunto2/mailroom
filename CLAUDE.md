@@ -7,8 +7,10 @@ MCP server in `src/server/mcp`. Biome formats with tabs, line width 100.
 - `bun run typecheck` (tsc), `bun run lint` (Biome), `bun run test` (Vitest in the Workers pool,
   `vitest.config.ts`; tests in `test/`, AWS and Google calls go to fake fetches).
 - Run the app from `.claude/launch.json` (port 3000, or the next free one).
-- Finished work goes to `main`. Workers Builds deploys it with `bun run deploy`, which applies D1
-  migrations before `wrangler deploy`. GitHub Actions runs lint, typecheck and tests on every push.
+- Finished work goes to `main`. In this fork a push deploys nothing and runs no checks: production
+  is deployed by hand with `./deploy.sh`, on Rustam's word (FORK.md, "Deploy"). It runs
+  `bun run deploy`, which applies D1 migrations before `wrangler deploy`. Upstream does both on
+  every push, with Workers Builds and GitHub Actions.
 
 ## Verify before pushing
 
