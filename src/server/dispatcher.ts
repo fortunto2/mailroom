@@ -1,13 +1,18 @@
 import { DurableObject, env } from "cloudflare:workers";
 import { and, asc, eq, inArray, isNotNull, lte, or, sql } from "drizzle-orm";
+import { suppressedAmong } from "./address-checks";
 import { bareAddress } from "./aws/mime";
 import { broadcastContent } from "./broadcasts";
-import { db, schema } from "./db";
+import { ALL_BROADCASTS_GROUP } from "./contacts";
+import { bump } from "./counters";
+import { batch, db, schema } from "./db";
 import { maxSendRate } from "./env";
 import { domainFor, orgContext } from "./org";
 import { paceFor } from "./org-aws";
 import { deliver, markRefused, markSent, storedContents } from "./send";
-import { iso } from "./time";
+import { dayOf, iso } from "./time";
+import { unsubscribedAmong } from "./unsubscribes";
+import { emitEvent } from "./webhooks";
 
 /**
  * One per deployment. It keeps the AWS account's send rate (MAX_SEND_RATE a second, across every
@@ -110,6 +115,12 @@ export class Dispatcher extends DurableObject {
 					await cancelClaimed(row.id, Date.now());
 					continue;
 				}
+				// Unsubscribed or suppressed since it was queued: it doesn't go either.
+				const left = row.broadcast_id ? await leftSince(row) : null;
+				if (left) {
+					await suppressClaimed(row, left, Date.now());
+					continue;
+				}
 				const messageId = await deliver(ctx, row, stored.content);
 				await markSent(row.id, messageId);
 				if (warmupKey) {
@@ -160,6 +171,49 @@ async function cancelClaimed(emailId: string, now: number) {
 			last_event_at: iso(now),
 		})
 		.where(and(eq(e.id, emailId), eq(e.status, "sending")));
+}
+
+type EmailRow = typeof schema.emails.$inferSelect;
+
+/**
+ * Why a broadcast's email no longer goes to its contact: suppressed, or out of its topic or of
+ * every broadcast, since it was queued (a local-time send waits up to a day, a paused brand
+ * longer). Read fresh; null when it still goes.
+ */
+async function leftSince(row: EmailRow): Promise<string | null> {
+	const address = bareAddress(row.to[0] ?? "").toLowerCase();
+	const groups = [
+		...new Set([row.unsubscribe_group ?? ALL_BROADCASTS_GROUP, ALL_BROADCASTS_GROUP]),
+	];
+	const [suppressed, ...out] = await Promise.all([
+		suppressedAmong(row.organization_id, [address]),
+		...groups.map((g) => unsubscribedAmong(row.organization_id, g, [address])),
+	]);
+	const group = groups.find((_, i) => out[i]?.has(address));
+	return suppressed[address] ?? (group ? `unsubscribed (${group})` : null);
+}
+
+/** A claimed email whose recipient left: recorded as suppressed, the same as one never queued. */
+async function suppressClaimed(row: EmailRow, reason: string, now: number) {
+	const e = schema.emails;
+	const address = bareAddress(row.to[0] ?? "").toLowerCase();
+	const error = `${address}: ${reason}`;
+	const [done] = await db
+		.update(e)
+		.set({
+			status: "suppressed",
+			dropped: { [address]: reason },
+			error,
+			send_at: null,
+			locked_until: null,
+			last_event: "suppressed",
+			last_event_at: iso(now),
+		})
+		.where(and(eq(e.id, row.id), eq(e.status, "sending")))
+		.returning({ id: e.id });
+	if (!done) return;
+	await batch(bump(row.organization_id, dayOf(now), row.from, "suppressed"));
+	await emitEvent(row.organization_id, "email.suppressed", row.id, { reason: error }, now);
 }
 
 /** Of the claimed emails' broadcasts, those canceled or deleted since (read fresh, not cached). */

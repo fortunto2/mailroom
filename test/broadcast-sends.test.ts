@@ -11,17 +11,19 @@ import {
 	sendBroadcast,
 	variantStats,
 } from "@/server/broadcasts";
-import { createSegment, upsertContact } from "@/server/contacts";
+import { createSegment, createTopic, updateContact, upsertContact } from "@/server/contacts";
 import { db, schema } from "@/server/db";
 import type { Dispatcher } from "@/server/dispatcher";
+import { addSuppression } from "@/server/suppressions";
 import { learnTimezone } from "@/server/tracking";
+import { handleUnsubscribePage, unsubscribeToken } from "@/server/unsubscribes";
 import { fakeOutside, seedOrg } from "./helpers";
 
 beforeEach(async () => {
 	await db.delete(schema.emails);
 });
 
-async function setUp(n: number) {
+async function setUp(n: number, topic?: string) {
 	const aws = fakeOutside();
 	const org = await seedOrg();
 	const seg = await createSegment(org.id, { name: "All" });
@@ -33,6 +35,7 @@ async function setUp(n: number) {
 	const b = await createBroadcast(org.id, org.id, {
 		name: "News",
 		segment_id: seg.id,
+		topic_id: topic ? (await createTopic(org.id, { name: topic })).id : null,
 		from: `Hotel <news@${org.domain}>`,
 		subject: "Subject A",
 		html: "<p>Hi</p>",
@@ -251,8 +254,8 @@ describe("a queued broadcast on its way out", () => {
 		);
 
 	/** Queued for a local time days away: nothing goes until `makeDue`. */
-	async function setUpQueued(n: number) {
-		const s = await setUp(n);
+	async function setUpQueued(n: number, topic?: string) {
+		const s = await setUp(n, topic);
 		const local_time = new Date(Date.now() + 3 * 86_400_000).toISOString().slice(0, 16);
 		const x = await sendBroadcast(s.org.id, s.b.id, null, Date.now(), { local_time });
 		expect(await runBroadcasts(Date.parse(x.scheduled_at as string), x.id)).toBe(n);
@@ -291,5 +294,37 @@ describe("a queued broadcast on its way out", () => {
 		expect(sentBy(s)).toHaveLength(1);
 		const statuses = (await emailsOf(s.b.id)).map((e) => e.status).sort();
 		expect(statuses).toEqual(["canceled", "canceled", "canceled", "sent"]);
+	});
+
+	it("skips who unsubscribed, left the topic or was suppressed after it was queued", async () => {
+		const s = await setUpQueued(4, "Offers");
+		const queued = new Map((await emailsOf(s.b.id)).map((e) => [e.to[0], e]));
+		const first = queued.get("c000@guest.test");
+		expect(first?.unsubscribe_group).toMatch(/^topic:/);
+		// One uses its email's link (the topic), one leaves every broadcast, one is suppressed.
+		const token = await unsubscribeToken(first?.id as string, "c000@guest.test");
+		const left = await handleUnsubscribePage(
+			new Request(`https://mailroom.test/unsubscribe?t=${encodeURIComponent(token)}`, {
+				method: "POST",
+				body: new URLSearchParams({ "List-Unsubscribe": "One-Click" }),
+			}),
+		);
+		expect(left.status).toBe(200);
+		await updateContact(s.org.id, "c001@guest.test", { unsubscribed: true });
+		await addSuppression(s.org.id, "c002@guest.test");
+		await makeDue(0, 1, 2, 3);
+		await dispatch();
+		expect(sentBy(s)).toEqual(["c003@guest.test"]);
+		const after = (await emailsOf(s.b.id)).map((e) => [e.to[0], e.status, e.error]);
+		expect(after.sort()).toEqual([
+			[
+				"c000@guest.test",
+				"suppressed",
+				`c000@guest.test: unsubscribed (${first?.unsubscribe_group})`,
+			],
+			["c001@guest.test", "suppressed", "c001@guest.test: unsubscribed (broadcasts)"],
+			["c002@guest.test", "suppressed", "c002@guest.test: suppressed (manual)"],
+			["c003@guest.test", "sent", null],
+		]);
 	});
 });
