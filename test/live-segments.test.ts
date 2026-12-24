@@ -1,6 +1,7 @@
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
 import { recordEvent } from "@/server/automations";
+import { createBroadcast, runBroadcasts, sendBroadcast } from "@/server/broadcasts";
 import {
 	addToSegment,
 	createProperty,
@@ -128,6 +129,55 @@ describe("live segments", () => {
 		});
 		expect(not.count).toBe(2);
 		expect(not.sample.map((c) => c.id)).toContain(luis.id);
+	});
+
+	it("holds a broadcast whose segment can't be refreshed, then sends to who fits", async () => {
+		const { org, ana, luis, eva } = await people();
+		const s = await createSegment(org.id, {
+			name: "Pro",
+			rules: {
+				match: "all",
+				conditions: [{ type: "property", key: "plan", op: "is", value: "pro" }],
+			},
+		});
+		expect(await members(s.id)).toEqual([ana.id, luis.id].sort());
+		// Eva goes pro and Luis leaves it, but nobody has worked the segment out since.
+		await upsertContact(org.id, { email: eva.email, properties: { plan: "pro" } });
+		await upsertContact(org.id, { email: luis.email, properties: { plan: "free" } });
+		const b = await createBroadcast(org.id, org.id, {
+			segment_id: s.id,
+			from: `Hotel <news@${org.domain}>`,
+			subject: "For pros",
+			html: "<p>Hi</p>",
+		});
+		const later = Date.now() + 5 * 60_000;
+		await sendBroadcast(org.id, b.id, null, later);
+		const stored = () =>
+			db.select().from(schema.broadcasts).where(eq(schema.broadcasts.id, b.id)).get();
+		const sentTo = async () =>
+			(
+				await db
+					.select({ to: schema.emails.recipient })
+					.from(schema.emails)
+					.where(eq(schema.emails.broadcast_id, b.id))
+			).map((e) => e.to);
+
+		await db.run(
+			sql`CREATE TRIGGER refuse BEFORE INSERT ON contact_segments BEGIN SELECT RAISE(ABORT, 'refused'); END`,
+		);
+		try {
+			expect(await runBroadcasts(later, b.id)).toBe(0);
+		} finally {
+			await db.run(sql`DROP TRIGGER refuse`);
+		}
+		expect(await sentTo()).toEqual([]);
+		const held = await stored();
+		expect(held).toMatchObject({ status: "scheduled", queued: 0 });
+		expect(held?.error).toMatch(/^Queueing stopped/);
+
+		expect(await runBroadcasts(later + 60_000, b.id)).toBe(2);
+		expect((await sentTo()).sort()).toEqual([ana.email, eva.email].sort());
+		expect(await stored()).toMatchObject({ status: "sent", error: null });
 	});
 
 	it("refuses hand changes and rules that name another live segment", async () => {

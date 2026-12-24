@@ -1,5 +1,5 @@
 import { and, eq } from "drizzle-orm";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { sameShape } from "@/server/automations";
 import { setBrandPaused } from "@/server/brands";
 import {
@@ -15,7 +15,7 @@ import { replyFailed, threadReceived } from "@/server/conversations";
 import { db, schema } from "@/server/db";
 import { handleSns } from "@/server/events";
 import { setDomainPaused } from "@/server/provision";
-import { setApprovalRequired } from "@/server/reviews";
+import { contentHash, setApprovalRequired } from "@/server/reviews";
 import { createEmails, parseSend } from "@/server/send";
 import { fakeOutside, seedOrg, snsNotification, uid, useTopic } from "./helpers";
 
@@ -58,6 +58,34 @@ describe("broadcasts", () => {
 			}),
 		).rejects.toThrow(/review/);
 		expect((await broadcast(b.id))?.status).toBe("draft");
+	});
+
+	it("won't schedule an edit saved after the approval was checked", async () => {
+		const { org, b } = await setUp();
+		await setApprovalRequired(org.id, true);
+		await db
+			.update(schema.broadcasts)
+			.set({ review: "approved", review_hash: await contentHash(b) })
+			.where(eq(schema.broadcasts.id, b.id));
+		// Another editor saves right as the send checks the approval (it hashes the content).
+		const digest = crypto.subtle.digest.bind(crypto.subtle);
+		const spy = vi.spyOn(crypto.subtle, "digest").mockImplementationOnce(async (...a) => {
+			await updateBroadcast(
+				org.id,
+				org.id,
+				b.id,
+				{ subject: "Not approved" },
+				Date.now() + 1000,
+			);
+			return digest(...a);
+		});
+		await expect(sendBroadcast(org.id, b.id)).rejects.toThrow(/changed/);
+		spy.mockRestore();
+		expect(await broadcast(b.id)).toMatchObject({
+			status: "draft",
+			subject: "Not approved",
+			review: null,
+		});
 	});
 
 	it("unscheduling one the cron already started stops it instead of making it a draft", async () => {

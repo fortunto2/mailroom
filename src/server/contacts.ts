@@ -926,9 +926,16 @@ export async function contactValuesAt(brand: string, address: string) {
 	return c ? contactValues(brand, c) : null;
 }
 
-/** The values a contact fills in a template: FIRST_NAME, LAST_NAME, EMAIL and contact.<key>. */
-export async function contactValues(brand: string, c: Contact) {
-	const props = await listProperties(brand);
+/**
+ * The values a contact fills in a template: FIRST_NAME, LAST_NAME, EMAIL and contact.<key>. For
+ * many contacts, pass the brand's properties: reading them is a query each time.
+ */
+export async function contactValues(
+	brand: string,
+	c: Contact,
+	declared?: Awaited<ReturnType<typeof listProperties>>,
+) {
+	const props = declared ?? (await listProperties(brand));
 	const values: Record<string, string | number> = {
 		FIRST_NAME: c.first_name ?? "",
 		LAST_NAME: c.last_name ?? "",
