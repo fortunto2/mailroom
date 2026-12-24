@@ -1,3 +1,4 @@
+import { eq } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
 import {
 	aiSettingsView,
@@ -17,6 +18,7 @@ import {
 	mergeConversations,
 	startConversation,
 } from "@/server/conversations";
+import { db, schema } from "@/server/db";
 import { sender } from "@/server/inbox-api";
 import { notifyInboxChange } from "@/server/inbox-live";
 import { memberActor } from "@/server/inboxes";
@@ -113,6 +115,53 @@ describe("Inbox upgrades, AI Copilot, and Automation dry-run", () => {
 		await vi.waitFor(() => expect(masked.subject()).toBe("•••••• is your code"));
 		masked.ws.close();
 		full.ws.close();
+	});
+
+	it("stops showing codes to a tab whose member lost that permission, and drops one who left", async () => {
+		const org = await seedOrg();
+		const userId = `user_${uid()}`;
+		await db.insert(schema.user).values({ id: userId, name: "Ana", email: `${userId}@x.test` });
+		const id = `mem_${uid()}`;
+		const mine = eq(schema.member.id, id);
+		await db
+			.insert(schema.member)
+			.values({ id, organizationId: org.id, userId, role: "admin", createdAt: new Date() });
+		const res = await openRoomSocket(
+			`org:${org.id}`,
+			new Request("https://mailroom.test/inbox-live", {
+				headers: {
+					upgrade: "websocket",
+					"x-chat-role": "team",
+					"x-chat-masked": "0",
+					"x-chat-member": `${org.id}:${userId}`,
+				},
+			}),
+		);
+		const ws = res.webSocket as WebSocket;
+		ws.accept();
+		const subjects: string[] = [];
+		let closed = 0;
+		ws.addEventListener("message", (e) => {
+			const event = JSON.parse(e.data as string);
+			if (event.type === "inbox.changed") subjects.push(event.subject);
+		});
+		ws.addEventListener("close", (e) => {
+			closed = e.code;
+		});
+		const arrives = () =>
+			notifyInboxChange(org.id, { kind: "inbound", subject: "482913 is your code" });
+		await arrives();
+		await vi.waitFor(() => expect(subjects).toEqual(["482913 is your code"]));
+		await db
+			.update(schema.member)
+			.set({ revokedPermissions: '["emails:unmasked"]' })
+			.where(mine);
+		await arrives();
+		await vi.waitFor(() => expect(subjects[1]).toBe("•••••• is your code"));
+		await db.delete(schema.member).where(mine);
+		await arrives();
+		await vi.waitFor(() => expect(closed).toBe(1008));
+		expect(subjects).toHaveLength(2);
 	});
 
 	it("encrypts BYO AI keys, drafts replies, summarizes threads, and polishes text", async () => {

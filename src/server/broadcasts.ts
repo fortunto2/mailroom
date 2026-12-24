@@ -1,6 +1,6 @@
 import { and, asc, desc, eq, gt, inArray, notExists, sql } from "drizzle-orm";
 import { z } from "zod";
-import { hasBlockConditions, parseDoc, renderEmail } from "../lib/email-doc";
+import { parseDoc, renderEmail } from "../lib/email-doc";
 import { fill, fillOnly, htmlToText } from "../lib/template-fill";
 import { LOCAL, localSpan, validZone, zonedInstant } from "../lib/zoned";
 import { bareAddress } from "./aws/mime";
@@ -18,7 +18,7 @@ import { ApiError, notFound, validation } from "./errors";
 import { domainFor, orgContext } from "./org";
 import { publicUrl } from "./public-host";
 import type { StoredContent } from "./send";
-import { designFilled, getTemplate, variableValues } from "./templates";
+import { designFilled, getTemplate, htmlFor, variableValues } from "./templates";
 import { iso } from "./time";
 
 /**
@@ -899,28 +899,7 @@ export async function broadcastContent(email: {
 	const escaped = Object.fromEntries(
 		Object.entries(values).map(([k, v]) => [k, v == null ? v : escapeHtml(String(v))]),
 	);
-	let baseHtml = x.html;
-	if (x.design && hasBlockConditions(x.design)) {
-		const contactSegments = contact
-			? (
-					await db
-						.select({
-							id: schema.contactSegments.segment_id,
-							name: schema.segments.name,
-						})
-						.from(schema.contactSegments)
-						.innerJoin(
-							schema.segments,
-							eq(schema.segments.id, schema.contactSegments.segment_id),
-						)
-						.where(eq(schema.contactSegments.contact_id, contact.id))
-				).flatMap((r) => [r.id, r.name])
-			: [];
-		baseHtml = renderEmail(x.design, {
-			title: x.subject,
-			context: { values, segments: contactSegments },
-		});
-	}
+	const baseHtml = await htmlFor(x, address, values);
 	let html = baseHtml ? fill(baseHtml, escaped) : undefined;
 	if (html && x.campaign_id) {
 		const { tagLinks, utmOf } = await import("./campaigns");

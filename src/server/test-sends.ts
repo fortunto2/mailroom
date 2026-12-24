@@ -4,21 +4,25 @@
  * to anyone else, blank names, so each placeholder shows its fallback. Each address gets
  * an email of its own: nobody sees another's values or address.
  */
+import { eq } from "drizzle-orm";
 import { fill, htmlToText } from "../lib/template-fill";
+import { bareAddress } from "./aws/mime";
 import { type Broadcast, escapeHtml } from "./broadcasts";
 import { contactValuesAt } from "./contacts";
+import { db, schema } from "./db";
 import { kickDispatcher, rateGate } from "./dispatcher";
 import { baseUrl } from "./env";
 import { ApiError } from "./errors";
-import { brandForSend, createEmails, parseSend, type SendOptions } from "./send";
-import { applyTemplate } from "./templates";
+import { brandForSend, createEmails, parseSend, type SendOptions, type SendResult } from "./send";
+import { applyTemplate, htmlFor } from "./templates";
 
 type Source = SendOptions["source"];
 
 /**
  * One email per test address, sent now (a batch would be queued, and a refusal known only later);
- * the first one's id. An address that's refused doesn't stop the others: the error names it.
- * `make` fills the content for the first of the addresses it's given.
+ * the first one's id. One that doesn't go (refused, suppressed, a failure on the way) doesn't stop
+ * the others: the error names each and why, so only those need another try. `make` fills the
+ * content for the first of the addresses it's given.
  */
 async function sendEach(
 	organizationId: string,
@@ -28,30 +32,47 @@ async function sendEach(
 ) {
 	// The list as a whole is checked first: 1 to 50 valid addresses.
 	await make(to);
+	// "Ana <ana@x.com>" and "ana@x.com" are one mailbox.
+	const once = new Map(to.map((a) => [bareAddress(a).toLowerCase(), a]));
 	const inputs = [];
-	for (const address of new Set(to)) inputs.push(await make([address]));
+	for (const address of once.values()) inputs.push(await make([address]));
 	const brand = await brandForSend(organizationId, inputs);
-	const results = [];
+	const sent: (string | undefined)[] = [];
+	const refused: { to: string; error: unknown }[] = [];
 	for (const input of inputs) {
-		const [r] = await createEmails(brand, [input], {
+		const error = await createEmails(brand, [input], {
 			source,
 			kick: kickDispatcher,
 			gate: rateGate,
-		});
-		results.push({ to: input.to.join(", "), id: r?.id, error: r?.error });
+		}).then(
+			async ([r]) => {
+				const why = r && (r.error ?? (await notSent(r)));
+				if (!why) sent.push(r?.id);
+				return why;
+			},
+			(e) => e ?? new Error("Unknown error"),
+		);
+		if (error) refused.push({ to: input.to.join(", "), error });
 	}
-	const refused = results.flatMap((r) => (r.error ? [{ to: r.to, error: r.error }] : []));
 	const [first] = refused;
-	if (first && results.length === 1) throw first.error;
+	if (first && inputs.length === 1) throw first.error;
 	if (first)
 		throw new ApiError(
-			first.error.status,
-			first.error.code,
-			`The test was refused for ${refused.length} of ${results.length} addresses: ${refused
-				.map((r) => `${r.to} (${r.error.message})`)
+			first.error instanceof ApiError ? first.error.status : 500,
+			first.error instanceof ApiError ? first.error.code : "send_failed",
+			`The test was refused for ${refused.length} of ${inputs.length} addresses: ${refused
+				.map((r) => `${r.to} (${r.error instanceof Error ? r.error.message : r.error})`)
 				.join("; ")}`,
 		);
-	return results[0]?.id ?? null;
+	return sent[0] ?? null;
+}
+
+/** Why an email was recorded and not sent: its address is suppressed, or takes no email. */
+async function notSent(r: SendResult) {
+	if (r.status !== "suppressed" && r.status !== "failed") return;
+	const e = schema.emails;
+	const row = await db.select({ error: e.error }).from(e).where(eq(e.id, r.id)).get();
+	return new ApiError(422, "not_sent", row?.error ?? `The test was ${r.status}`);
 }
 
 /** The saved broadcast to test addresses, subject prefixed [Test]. */
@@ -82,7 +103,9 @@ async function broadcastTest(x: Broadcast, to: string[]) {
 	const escaped = Object.fromEntries(
 		Object.entries(values).map(([k, v]) => [k, typeof v === "string" ? escapeHtml(v) : v]),
 	);
-	const html = x.html ? fill(x.html, escaped) : undefined;
+	const address = bareAddress(to[0] ?? "").toLowerCase();
+	const base = await htmlFor(x, address, values);
+	const html = base ? fill(base, escaped) : undefined;
 	return parseSend({
 		brand: x.organization_id,
 		from: x.from,

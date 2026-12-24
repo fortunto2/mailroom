@@ -1,10 +1,13 @@
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
+import { DEFAULT_THEME, type EmailDoc, parseDoc, renderEmail } from "@/lib/email-doc";
 import { contactKeyMixups, fillOnly, toContactKeys } from "@/lib/template-fill";
 import { handleApi } from "@/server/api";
 import { createKey } from "@/server/api-keys";
+import { createSegment, upsertContact } from "@/server/contacts";
 import { db, schema } from "@/server/db";
 import { storedContent } from "@/server/send";
+import { addSuppression } from "@/server/suppressions";
 import { fill, htmlToText } from "@/server/templates";
 import { sendBroadcastTest, sendTemplateTest } from "@/server/test-sends";
 import { fakeOutside, seedOrg } from "./helpers";
@@ -254,6 +257,95 @@ describe("templates", () => {
 				message: "fake MessageRejected",
 			});
 		}
+	});
+
+	describe("a broadcast's test", () => {
+		async function setUpTest(design?: EmailDoc) {
+			const aws = fakeOutside();
+			const org = await orgWithKey();
+			const b = await call(org.token, "POST", "/broadcasts", {
+				from: `Uni <news@${org.domain}>`,
+				subject: "Hi",
+				html: "<p>Hi</p>",
+			});
+			const { id } = (await b.json()) as { id: string };
+			if (design)
+				await db
+					.update(schema.broadcasts)
+					.set({ design, html: renderEmail(design, { title: "Hi" }) })
+					.where(eq(schema.broadcasts.id, id));
+			const x = await db
+				.select()
+				.from(schema.broadcasts)
+				.where(eq(schema.broadcasts.id, id))
+				.get();
+			const send = (...to: string[]) =>
+				sendBroadcastTest(org.id, x as never, to, "dashboard");
+			return { aws, org, send };
+		}
+
+		it("goes once to a mailbox written two ways", async () => {
+			const { aws, send } = await setUpTest();
+			await send("alice@example.com", "Alice <Alice@example.com>");
+			expect(aws.sends).toHaveLength(1);
+		});
+
+		it("says when an address is suppressed, on its own or among others", async () => {
+			const { aws, org, send } = await setUpTest();
+			await addSuppression(org.id, "gone@else.test");
+			await expect(send("gone@else.test")).rejects.toMatchObject({
+				code: "not_sent",
+				message: "gone@else.test: suppressed (manual)",
+			});
+			await expect(send("gone@else.test", "b@else.test")).rejects.toMatchObject({
+				message: expect.stringMatching(/1 of 2 addresses: gone@else.test \(.*suppressed/),
+			});
+			expect(aws.sends).toHaveLength(1);
+		});
+
+		it("goes on past a failure on the way, and names only the address that needs another try", async () => {
+			const { aws, send } = await setUpTest();
+			await db.run(
+				sql`CREATE TRIGGER refuse_b BEFORE INSERT ON emails WHEN NEW.recipient = 'b@else.test' BEGIN SELECT RAISE(ABORT, 'database down'); END`,
+			);
+			try {
+				await expect(send("a@else.test", "b@else.test", "c@else.test")).rejects.toThrow(
+					/1 of 3 addresses: b@else\.test/,
+				);
+			} finally {
+				await db.run(sql`DROP TRIGGER refuse_b`);
+			}
+			expect(aws.sends.map((s) => s.body.Destination)).toEqual([
+				{ ToAddresses: ["a@else.test"] },
+				{ ToAddresses: ["c@else.test"] },
+			]);
+		});
+
+		it("shows each address only the blocks its contact would get", async () => {
+			const block = (id: string, html: string, segment?: string) => ({
+				id,
+				type: "text",
+				html,
+				align: "left",
+				...(segment ? { show_if: { field: "segment", op: "eq", value: segment } } : {}),
+			});
+			const design = parseDoc({
+				version: 1,
+				theme: DEFAULT_THEME,
+				blocks: [block("a", "<p>Hello all</p>"), block("b", "<p>PRO CODE</p>", "Paying")],
+			}) as EmailDoc;
+			const { org, send } = await setUpTest(design);
+			const { id: segment } = await createSegment(org.id, { name: "Paying" });
+			await upsertContact(org.id, { email: "pro@uni.test", segments: [segment] });
+			await upsertContact(org.id, { email: "free@uni.test" });
+			const html = async (to: string) =>
+				(await storedContent((await send(to)) as string))?.content.html;
+			expect(await html("Pro <PRO@uni.test>")).toContain("PRO CODE");
+			for (const to of ["free@uni.test", "stranger@uni.test"]) {
+				expect(await html(to)).toContain("Hello all");
+				expect(await html(to)).not.toContain("PRO CODE");
+			}
+		});
 	});
 
 	it("creates, publishes and sends a template with variables, by id or alias", async () => {
