@@ -18,8 +18,8 @@ and keeps its own diff as small as it can, so that merging upstream stays confli
 | Change | Files | Status |
 |---|---|---|
 | Polls: `poll_<id>` property after every answer, `reward_code` card on the first answer | `src/server/polls.ts`, `test/newsletters.test.ts` | fork-only (`Fork:`); upstream's `save_property` and action cards cover new polls |
-| Volume alerts: brand admins are warned when daily mail or sign-ups spike (hourly, minute 7) | `src/server/volume-alerts.ts`, `src/server/cron.ts` (one line) | fork-only, not marked yet |
-| Sign-up confirmations in Russian, opt-in per form (`confirmation_language`) | `src/lib/signup-form-render.ts`, `src/server/signup-forms.ts` | fork-only, not marked yet; an upstream candidate (a language per form) |
+| Volume alerts: brand admins are warned when daily mail or sign-ups spike (hourly, minute 7) | `src/server/volume-alerts.ts`, `src/server/cron.ts` (one line) | fork-only (`Fork:`) |
+| Sign-up confirmations in Russian, opt-in per form (`confirmation_language`) | `src/lib/signup-form-render.ts`, `src/server/signup-forms.ts` | fork-only (`Fork:`); an upstream candidate (a language per form) |
 | Local deploy script and its config ignored | `.gitignore` | fork-only (`Fork:`) |
 | This file and the weekly sync check | `FORK.md`, `scripts/fork-sync.sh` | fork-only |
 | The structure sensor: a named place for every file (solo-factory's `entropy.py` and base, same bytes), run by the Stop gate and pre-commit | `scripts/entropy.py`, `scripts/entropy-base.toml`, `scripts/entropy.toml`, `.solo-verify`, `.githooks/pre-commit` | fork-only |
