@@ -1,6 +1,7 @@
 import { env } from "cloudflare:workers";
 import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { auth } from "@/server/auth";
 import { db, schema } from "@/server/db";
 import { forgetOrg } from "@/server/org";
 import { sendSystemEmail } from "@/server/system-email";
@@ -88,5 +89,50 @@ describe("system emails", () => {
 		await sendSystemEmail(message);
 		expect(aws.sends).toHaveLength(1);
 		expect(aws.sends[0]?.body.TenantName).toBe(`mailroom-${org.slug}`);
+	});
+});
+
+describe("sign-in emails", () => {
+	const ask = () =>
+		auth().api.sendVerificationOTP({
+			body: { email: "admin@mailroom.test", type: "sign-in" },
+		});
+
+	it("keep the code out of the subject, and out of the emails of who owns the domain", async () => {
+		const aws = fakeOutside();
+		const org = await seedOrg();
+		vars.SYSTEM_FROM = `Mailroom <no-reply@${org.domain}>`;
+		await ask();
+		await vi.waitFor(() => expect(aws.sends).toHaveLength(1));
+		const { body } = aws.sends[0] as { body: Record<string, unknown> };
+		const raw = atob((body.Content as { Raw: { Data: string } }).Raw.Data);
+		expect(raw).toContain("Subject: Your Mailroom sign-in code");
+		// Its events would put it in the organization's emails too.
+		expect(body.ConfigurationSetName).toBeUndefined();
+		const kept = await db
+			.select()
+			.from(schema.emails)
+			.where(eq(schema.emails.organization_id, org.id));
+		expect(kept).toHaveLength(0);
+	});
+
+	it("aren't printed by a deployment with nothing to send them, only by local development", async () => {
+		fakeOutside();
+		const lines: string[] = [];
+		const spies = (["log", "error", "warn"] as const).map((k) =>
+			vi.spyOn(console, k).mockImplementation((...a) => void lines.push(a.join(" "))),
+		);
+		try {
+			await sendSystemEmail({ ...message, secret: true });
+			expect(lines.join()).toContain("123456");
+			lines.length = 0;
+			vi.stubEnv("PROD", true);
+			await sendSystemEmail({ ...message, secret: true });
+		} finally {
+			vi.unstubAllEnvs();
+			for (const s of spies) s.mockRestore();
+		}
+		expect(lines.join()).toMatch(/not sent/);
+		expect(lines.join()).not.toMatch(/123456|código|ana@/);
 	});
 });

@@ -22,6 +22,7 @@ import { db, schema } from "@/server/db";
 import { sender } from "@/server/inbox-api";
 import { notifyInboxChange } from "@/server/inbox-live";
 import { memberActor } from "@/server/inboxes";
+import { saveAlertChannel } from "@/server/team-alerts";
 import { fakeOutside, seedOrg, uid } from "./helpers";
 
 function actorFor(orgId: string, userId = `user_${uid()}`) {
@@ -84,14 +85,27 @@ describe("Inbox upgrades, AI Copilot, and Automation dry-run", () => {
 	it("dots the digits of a new email's subject for a teammate who can't see codes", async () => {
 		const org = await seedOrg();
 		const join = async (masked: boolean) => {
+			const userId = `user_${uid()}`;
+			await db
+				.insert(schema.user)
+				.values({ id: userId, name: "Ana", email: `${userId}@x.test` });
+			await db.insert(schema.member).values({
+				id: `mem_${uid()}`,
+				organizationId: org.id,
+				userId,
+				role: "admin",
+				revokedPermissions: masked ? '["emails:unmasked"]' : null,
+				createdAt: new Date(),
+			});
 			const res = await openRoomSocket(
 				`org:${org.id}`,
 				new Request("https://mailroom.test/inbox-live", {
 					headers: {
 						upgrade: "websocket",
 						"x-chat-role": "team",
-						"x-chat-user": masked ? "user_masked" : "user_full",
+						"x-chat-user": userId,
 						"x-chat-masked": masked ? "1" : "0",
+						"x-chat-member": `${org.id}:${userId}`,
 					},
 				}),
 			);
@@ -115,6 +129,53 @@ describe("Inbox upgrades, AI Copilot, and Automation dry-run", () => {
 		await vi.waitFor(() => expect(masked.subject()).toBe("•••••• is your code"));
 		masked.ws.close();
 		full.ws.close();
+	});
+
+	it("has a tab that never said whose it is connect again, and shows it nothing", async () => {
+		const org = await seedOrg();
+		const res = await openRoomSocket(
+			`org:${org.id}`,
+			new Request("https://mailroom.test/inbox-live", {
+				headers: { upgrade: "websocket", "x-chat-role": "team", "x-chat-masked": "0" },
+			}),
+		);
+		const ws = res.webSocket as WebSocket;
+		ws.accept();
+		const seen: string[] = [];
+		let closed = 0;
+		ws.addEventListener("message", (e) => seen.push(JSON.parse(e.data as string).type));
+		ws.addEventListener("close", (e) => {
+			closed = e.code;
+		});
+		await notifyInboxChange(org.id, { kind: "inbound", subject: "482913 is your code" });
+		// Any code but 4000 and 1008 makes the dashboard connect again (use-inbox-live.ts).
+		await vi.waitFor(() => expect(closed).toBe(1012));
+		expect(seen).not.toContain("inbox.changed");
+	});
+
+	it("dots the codes in what a team's alert channel gets, and keeps the rest", async () => {
+		const org = await seedOrg();
+		const bodies: string[] = [];
+		fakeOutside({
+			extra: (url, init) => {
+				if (url.host !== "hooks.slack.com") return;
+				bodies.push(String(init?.body));
+				return new Response("ok");
+			},
+		});
+		await saveAlertChannel(org.id, {
+			name: "#support",
+			webhook_url: "https://hooks.slack.com/services/T000/B000/X",
+			events: ["inbox.inbound", "chat.started"],
+		});
+		const subject = "482913 is your code for Acme";
+		for (const kind of ["inbound", "chat"] as const)
+			await notifyInboxChange(org.id, { kind, subject, contact: "a@x.test", unread: true });
+		expect(bodies).toHaveLength(2);
+		for (const b of bodies) {
+			expect(b).toContain("•••••• is your code for Acme");
+			expect(b).not.toContain("482913");
+		}
 	});
 
 	it("stops showing codes to a tab whose member lost that permission, and drops one who left", async () => {

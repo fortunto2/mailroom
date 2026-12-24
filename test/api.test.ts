@@ -448,12 +448,20 @@ describe("API", () => {
 			events: ["email.sent"],
 		});
 		const hook = await hookRes.text();
+		// A visitor's robot-check token, as a site passes it on (the call itself needn't work).
+		for (const field of ["turnstile", "cf-turnstile-response"])
+			await call(org.token, "POST", "/signup-forms/none/signups", {
+				email: "visitor@cliente.test",
+				[field]: "0.visitor-token",
+			});
 		await settleRequestLogs();
 		const r = schema.apiRequests;
 		const rows = await db.select().from(r).where(eq(r.organization_id, org.id));
 		const kept = rows.map((x) => `${x.request_body}\n${x.response_body}`).join("\n");
 		expect(kept).not.toContain(token);
 		expect(kept).toContain("[redacted]");
+		expect(kept).toContain("visitor@cliente.test");
+		expect(kept).not.toContain("0.visitor-token");
 		const secret = /whsec_[A-Za-z0-9+/=]+/.exec(hook)?.[0];
 		if (secret) expect(kept).not.toContain(secret);
 	});

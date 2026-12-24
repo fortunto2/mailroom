@@ -1862,7 +1862,7 @@ function SendTest({
 						setBusy(true);
 						try {
 							const r = await sendBroadcastTestFn({ data: { id, to } });
-							toast.success("Test sent");
+							toast[r.status === "sent" ? "success" : "info"](r.message);
 							onOpenChange(false);
 							if (r.id)
 								await router.navigate({ to: "/emails/$id", params: { id: r.id } });

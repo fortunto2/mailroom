@@ -111,7 +111,12 @@ export class ChatRoom extends DurableObject {
 		const asked = new Map<string, Promise<Access | null>>();
 		for (const ws of this.sockets("team")) {
 			const me = ws.deserializeAttachment() as Attached | null;
-			if (!me?.member || now - (me.checked ?? 0) < maxAge) continue;
+			// Connected before sockets said whose they are: the tab connects again, and says it.
+			if (!me?.member) {
+				ws.close(1012, "connect again");
+				continue;
+			}
+			if (now - (me.checked ?? 0) < maxAge) continue;
 			const [org = "", user = ""] = me.member.split(":");
 			const answer =
 				asked.get(me.member) ??

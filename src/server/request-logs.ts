@@ -15,9 +15,12 @@ const r = schema.apiRequests;
 /** Bodies are cut at this many characters; an email's HTML doesn't need to be kept twice. */
 const MAX_BODY = 16_000;
 
-/** Fields holding a credential (an API key's token, a webhook's signing secret, a password…). */
+/**
+ * Fields holding a credential (an API key's token, a webhook's signing secret, a password, a
+ * visitor's Turnstile token…).
+ */
 const SECRET_KEY =
-	/^(token|secret|signing_secret|password|private_key|api_key|access_key_id|secret_access_key|authorization)$/i;
+	/^(token|secret|signing_secret|password|private_key|api_key|access_key_id|secret_access_key|authorization|turnstile|cf-turnstile-response)$/i;
 /** Values that are credentials whatever they're called: Mailroom keys and webhook secrets. */
 const SECRET_VALUE = /^(mr_|whsec_)[A-Za-z0-9_+/=-]{16,}$/;
 

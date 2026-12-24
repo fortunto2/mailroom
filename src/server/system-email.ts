@@ -5,6 +5,7 @@ import { sendRaw } from "./aws/ses";
 import { db, schema } from "./db";
 import { aws, awsConfigured, cfg } from "./env";
 import { orgContext, tenantSends } from "./org";
+import { awsFor } from "./org-aws";
 import { createEmails } from "./send";
 
 /**
@@ -13,17 +14,25 @@ import { createEmails } from "./send";
  * SES or on any organization's tenant. If that's not set up or refuses, they go through SES from
  * SYSTEM_FROM_SES: when that address's domain belongs to an organization, like any other email of
  * it (its tenant, its logs), unless SES has paused that tenant; otherwise straight to SES. Without
- * either (local development) they're printed to the console.
+ * either they're printed to the console in local development, and only counted as unsent elsewhere.
+ * A `secret` one (a sign-in code or link) never goes through an organization: its members read its
+ * emails.
  */
 export async function sendSystemEmail(m: {
 	to: string;
 	subject: string;
 	text: string;
 	html: string;
+	secret?: boolean;
 }) {
 	if (await sendThroughCloudflare(m)) return;
 	const from = (cfg().SYSTEM_FROM_SES || cfg().SYSTEM_FROM)?.trim();
 	if (!from || !awsConfigured()) {
+		// The logs of a deployment aren't for codes or people's mail.
+		if (import.meta.env.PROD) {
+			console.error("system-email: not sent, neither Cloudflare nor SES is set up for it");
+			return;
+		}
 		const safeText = m.text.replace(/([?&](?:token|code|secret)=)[^\s&]+/gi, "$1[REDACTED]");
 		console.log(`[email to ${m.to}] ${m.subject}\n${safeText}`);
 		return;
@@ -36,6 +45,7 @@ export async function sendSystemEmail(m: {
 	const owner = owners.find((d) => host === d.name || host.endsWith(`.${d.name}`));
 	if (
 		owner &&
+		!m.secret &&
 		(await orgContext(owner.organization_id)).ready &&
 		(await ownerSends(owner.organization_id))
 	) {
@@ -47,7 +57,8 @@ export async function sendSystemEmail(m: {
 		if (r?.error) throw r.error;
 		return;
 	}
-	await sendRaw(aws(), {
+	// Without the organization's configuration set, whose events would put it in its emails.
+	await sendRaw(owner && m.secret ? await awsFor(owner.organization_id) : aws(), {
 		raw: utf8Base64(
 			buildMime({ from, to: [m.to], subject: m.subject, text: m.text, html: m.html }),
 		),

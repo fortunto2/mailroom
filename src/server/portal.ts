@@ -123,6 +123,7 @@ export async function issuePortalLink(
 		await sendSystemEmail({
 			to: email,
 			subject: "Your support portal sign-in link",
+			secret: true,
 			text: `Sign in to view and reply to your support tickets:\n\n${link}\n\nThis single-use link expires in 30 minutes.`,
 			html: `<p>Sign in to view and reply to your support tickets:</p><p><a href="${esc(link)}">Open Support Portal</a></p><p style="color:#666;font-size:13px">This single-use link expires in 30 minutes.</p>`,
 		}).catch(() => {});
