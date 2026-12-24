@@ -5,6 +5,7 @@ import { db, schema } from "@/server/db";
 import { claimDue, type Dispatcher } from "@/server/dispatcher";
 import { createEmails, MAX_ATTEMPTS, parseSend, storedContent } from "@/server/send";
 import { addSuppression } from "@/server/suppressions";
+import { saveBrandTransport } from "@/server/transports";
 import { fakeOutside, seedOrg, uid } from "./helpers";
 
 const rawOf = (send: { body: Record<string, unknown> }) =>
@@ -317,6 +318,51 @@ describe("sending", () => {
 		const [large] = await send("c@cliente.test", btoa(big), "photo.raw");
 		expect(large?.status).toBe("failed");
 		expect(large?.error?.message).toContain("too large to keep for a retry");
+	});
+
+	it("hands attachments and inline images to Resend and Postmark", async () => {
+		const posts: Record<string, unknown>[] = [];
+		const aws = fakeOutside({
+			extra: async (url, init) => {
+				if (!["api.resend.com", "api.postmarkapp.com"].includes(url.host)) return;
+				posts.push(JSON.parse(String(init?.body)));
+				return Response.json({ id: "x", MessageID: "x" });
+			},
+		});
+		const org = await seedOrg();
+		const pixel =
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+		const invoice = btoa("Total: 120.00");
+		for (const provider of ["resend", "postmark"]) {
+			await saveBrandTransport(org.id, { provider, api_key: "key_123456", enabled: true });
+			const [r] = await createEmails(org.id, [
+				parseSend({
+					from: `a@${org.domain}`,
+					to: "b@cliente.test",
+					subject: "Invoice",
+					html: '<img src="cid:logo">',
+					attachments: [
+						{ filename: "invoice.txt", content: invoice },
+						{ filename: "logo.png", content: pixel, content_id: "logo" },
+					],
+				}),
+			]);
+			expect(r?.status).toBe("sent");
+		}
+		expect(aws.sends).toHaveLength(0);
+		expect(posts[0]?.attachments).toEqual([
+			{ filename: "invoice.txt", content: invoice, content_type: "text/plain" },
+			{
+				filename: "logo.png",
+				content: pixel,
+				content_type: "image/png",
+				content_id: "logo",
+			},
+		]);
+		expect(posts[1]?.Attachments).toEqual([
+			{ Name: "invoice.txt", Content: invoice, ContentType: "text/plain" },
+			{ Name: "logo.png", Content: pixel, ContentType: "image/png", ContentID: "cid:logo" },
+		]);
 	});
 
 	it("never sends again what SES took when the database couldn't record it", async () => {

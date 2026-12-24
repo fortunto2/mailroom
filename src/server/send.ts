@@ -583,9 +583,9 @@ export async function deliver(
 		bcc,
 		reply_to: row.reply_to ?? undefined,
 		subject: row.subject,
-		html: body.html,
-		text: body.text,
-		headers: body.headers,
+		// The same html, text, headers and attachments the MIME above has: a provider that takes
+		// the email takes all of it.
+		...body,
 	});
 	if (externalId) return externalId;
 	const messageId = await sendRaw(await awsFor(ctx.id), {

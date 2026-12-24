@@ -1,6 +1,7 @@
 import { eq } from "drizzle-orm";
 import { z } from "zod";
 import { TRANSPORT_PROVIDERS, type TransportProvider } from "../lib/transports";
+import { type MimeAttachment, typeOf } from "./aws/mime";
 import { db, schema } from "./db";
 import { ApiError, validation } from "./errors";
 import { decryptSecret, encryptSecret } from "./org-aws";
@@ -93,6 +94,8 @@ export interface ExternalSendPayload {
 	html?: string;
 	text?: string;
 	headers?: Record<string, string>;
+	/** Base64 content; an inline image has the contentId its HTML names (cid:…). */
+	attachments?: MimeAttachment[];
 }
 
 /**
@@ -125,6 +128,16 @@ export async function sendViaExternalTransport(
 				...(payload.text ? { text: payload.text } : {}),
 				...(payload.headers && Object.keys(payload.headers).length
 					? { headers: payload.headers }
+					: {}),
+				...(payload.attachments?.length
+					? {
+							attachments: payload.attachments.map((a) => ({
+								filename: a.filename,
+								content: a.content,
+								content_type: a.contentType ?? typeOf(a.filename),
+								...(a.contentId ? { content_id: a.contentId } : {}),
+							})),
+						}
 					: {}),
 			}),
 		});
@@ -162,6 +175,16 @@ export async function sendViaExternalTransport(
 							Headers: Object.entries(payload.headers).map(([Name, Value]) => ({
 								Name,
 								Value,
+							})),
+						}
+					: {}),
+				...(payload.attachments?.length
+					? {
+							Attachments: payload.attachments.map((a) => ({
+								Name: a.filename,
+								Content: a.content,
+								ContentType: a.contentType ?? typeOf(a.filename),
+								...(a.contentId ? { ContentID: `cid:${a.contentId}` } : {}),
 							})),
 						}
 					: {}),
