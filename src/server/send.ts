@@ -124,7 +124,7 @@ export function parseSend(body: unknown, where = ""): Parsed {
 /** Total recipients per email (SES takes 50). */
 const MAX_RECIPIENTS = 50;
 /** A queued email's stored payload (with its attachments) at most, compressed. */
-const MAX_QUEUED_BYTES = 1_500_000;
+export const MAX_QUEUED_BYTES = 1_500_000;
 /** Scheduling is up to 30 days ahead (as Resend). */
 const MAX_SCHEDULE_MS = 30 * 86_400_000;
 
@@ -889,12 +889,12 @@ export async function createEmails(
 				console.error("send: sent, but not recorded", row.id, error),
 			);
 			results.push({ id: row.id, status: "sent" });
-		} catch (error) {
-			const outcome = await markRefused(
-				{ id: row.id, organization_id: organizationId, attempts: 0 },
-				error,
-				now,
-			);
+		} catch (refused) {
+			// The record of an immediate send has no attachments: kept now, for the retry (or, too
+			// large to keep, the refusal is final).
+			const { keepForRetry } = await import("./dispatcher");
+			const error = await keepForRetry(p, refused);
+			const outcome = await markRefused({ ...row, attempts: 0 }, error, now);
 			if (outcome === "retry") {
 				// Transient SES blip (timeout, 5xx, throttling): queued for Dispatcher retry, not a Sentry error.
 				console.warn("send: SES transient refusal, queued for retry", row.id, error);

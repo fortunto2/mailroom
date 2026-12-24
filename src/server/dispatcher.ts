@@ -2,15 +2,24 @@ import { DurableObject, env } from "cloudflare:workers";
 import { and, asc, eq, inArray, isNotNull, lte, or, sql } from "drizzle-orm";
 import { suppressedAmong } from "./address-checks";
 import { bareAddress } from "./aws/mime";
+import { SesError } from "./aws/ses";
 import { broadcastContent } from "./broadcasts";
 import { ALL_BROADCASTS_GROUP } from "./contacts";
 import { bump } from "./counters";
 import { batch, db, schema } from "./db";
 import { retrying } from "./db/retry";
 import { maxSendRate } from "./env";
+import { gzipJson } from "./gzip";
 import { domainFor, orgContext } from "./org";
 import { paceFor } from "./org-aws";
-import { deliver, markRefused, markSent, storedContents } from "./send";
+import {
+	deliver,
+	MAX_QUEUED_BYTES,
+	markRefused,
+	markSent,
+	type Prepared,
+	storedContents,
+} from "./send";
 import { dayOf, iso } from "./time";
 import { unsubscribedAmong } from "./unsubscribes";
 import { emitEvent } from "./webhooks";
@@ -290,9 +299,33 @@ async function nextDue(): Promise<number | null> {
 	return row?.at ? Date.parse(row.at) : null;
 }
 
+/**
+ * An immediate send refused for now is retried from its stored body, which was recorded without
+ * its attachments: they're added before it's queued. Too large to store, it can't be retried
+ * whole, so the error comes back as final: better failed than sent without them.
+ */
+export async function keepForRetry(p: Prepared, error: unknown): Promise<unknown> {
+	const final = error instanceof SesError && !error.transient && !error.credentials;
+	if (!p.files.length || final) return error;
+	const bytes = await gzipJson({ ...p.content, attachments: p.files });
+	if (bytes.byteLength > MAX_QUEUED_BYTES) {
+		const message = error instanceof Error ? error.message : String(error);
+		return new SesError(
+			400,
+			"AttachmentsTooLarge",
+			`${message} (its attachments are too large to keep for a retry; send it again)`,
+		);
+	}
+	await retrying(() =>
+		db
+			.update(schema.emailBodies)
+			.set({ content: Buffer.from(bytes) })
+			.where(eq(schema.emailBodies.email_id, p.row.id as string)),
+	);
+	return error;
+}
+
 async function dropAttachments(emailId: string, content: { attachments?: unknown }) {
-	const { gzipJson } = await import("./gzip");
-	const { eq } = await import("drizzle-orm");
 	const { attachments: _sent, ...rest } = content;
 	await db
 		.update(schema.emailBodies)

@@ -281,6 +281,44 @@ describe("sending", () => {
 		expect(MAX_ATTEMPTS).toBeGreaterThan(1);
 	});
 
+	it("retries an immediate send with its attachments, or fails it when they're too large to keep", async () => {
+		const aws = fakeOutside();
+		const org = await seedOrg();
+		const send = (to: string, content: string, filename = "invoice.txt") =>
+			createEmails(org.id, [
+				parseSend({
+					from: `a@${org.domain}`,
+					to,
+					subject: "Invoice",
+					text: "t",
+					attachments: [{ filename, content }],
+				}),
+			]);
+		const invoice = btoa("Total: 120.00");
+		aws.failNext(500, "InternalFailure");
+		const [r] = await send("b@cliente.test", invoice);
+		expect(r?.status).toBe("queued");
+		await db
+			.update(schema.emails)
+			.set({ send_at: new Date(Date.now() - 1000).toISOString() })
+			.where(eq(schema.emails.id, r?.id as string));
+		await runInDurableObject(dispatcher(), (o: Dispatcher) => o.alarm());
+		expect((await emailRow(r?.id as string))?.status).toBe("sent");
+		expect(aws.sends).toHaveLength(1);
+		expect(rawOf(aws.sends[0] as (typeof aws.sends)[0])).toContain(invoice);
+		// Once sent, only the rest is kept.
+		expect((await storedContent(r?.id as string))?.content.attachments).toBeUndefined();
+
+		// Random bytes don't compress: over what a queued email may hold.
+		let big = "";
+		for (let i = 0; i < 32; i++)
+			big += String.fromCharCode(...crypto.getRandomValues(new Uint8Array(60_000)));
+		aws.failNext(500, "InternalFailure");
+		const [large] = await send("c@cliente.test", btoa(big), "photo.raw");
+		expect(large?.status).toBe("failed");
+		expect(large?.error?.message).toContain("too large to keep for a retry");
+	});
+
 	it("never sends again what SES took when the database couldn't record it", async () => {
 		const aws = fakeOutside();
 		const org = await seedOrg();
