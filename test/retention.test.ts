@@ -1,5 +1,6 @@
 import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
+import { setArchiveEnabled } from "@/server/archive";
 import { purge } from "@/server/cron";
 import { db, schema } from "@/server/db";
 import { createEmails, parseSend } from "@/server/send";
@@ -20,6 +21,40 @@ describe("days in Mexico City", () => {
 });
 
 describe("retention", () => {
+	it("keeps an email still waiting to go, whatever its age, archived or not", async () => {
+		fakeOutside();
+		const old = Date.now() - 200 * 86_400_000;
+		for (const archive of [false, true]) {
+			const org = await seedOrg();
+			await setArchiveEnabled(org.id, archive);
+			const made = await createEmails(
+				org.id,
+				["queued", "sending", "delivered"].map((n) =>
+					parseSend({
+						from: `a@${org.domain}`,
+						to: `${n}@x.test`,
+						subject: "s",
+						text: "t",
+					}),
+				),
+				{ now: old, queue: true },
+			);
+			// As a paused domain's queue: held for later, and one that a run has claimed.
+			const later = new Date(Date.now() + 86_400_000).toISOString();
+			for (const [i, status] of (["queued", "sending", "delivered"] as const).entries())
+				await db
+					.update(schema.emails)
+					.set({ status, send_at: later, locked_until: later })
+					.where(eq(schema.emails.id, made[i]?.id as string));
+			await purge(Date.now());
+			const left = await db
+				.select({ status: schema.emails.status })
+				.from(schema.emails)
+				.where(eq(schema.emails.organization_id, org.id));
+			expect(left.map((r) => r.status).sort()).toEqual(["queued", "sending"]);
+		}
+	});
+
 	it("drops old bodies and logs in chunks, but never the body of an email still waiting to go", async () => {
 		fakeOutside();
 		const org = await seedOrg();

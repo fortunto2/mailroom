@@ -1,5 +1,6 @@
 import { and, asc, eq, inArray, lt, notInArray, sql } from "drizzle-orm";
 import { batch, chunk, db, schema } from "./db";
+import type { EmailStatus } from "./db/schema";
 import { baseUrl, cfg } from "./env";
 import { gunzipJson } from "./gzip";
 import { iso } from "./time";
@@ -108,15 +109,23 @@ async function store<T extends { id: string }>(
 const e = schema.emails;
 const ev = schema.emailEvents;
 const b = schema.emailBodies;
+/** Still to go: never archived or deleted, whatever its age. */
+const WAITING: EmailStatus[] = ["queued", "scheduled", "sending"];
 
-/** Emails (with their events) created before `before`: archived, then deleted. */
+/** Emails (with their events) created before `before`, not still waiting to go: archived, then deleted. */
 export async function archiveEmails(bucket: R2Bucket, before: string, rounds = 40) {
 	let n = 0;
 	for (let i = 0; i < rounds; i++) {
 		const rows = await db
 			.select()
 			.from(e)
-			.where(and(lt(e.created_at, before), archived(e.organization_id)))
+			.where(
+				and(
+					lt(e.created_at, before),
+					archived(e.organization_id),
+					notInArray(e.status, WAITING),
+				),
+			)
 			.orderBy(asc(e.created_at))
 			.limit(PAGE);
 		if (!rows.length) break;
@@ -175,7 +184,7 @@ export async function archiveBodies(bucket: R2Bucket, before: string, rounds = 4
 				and(
 					lt(b.created_at, before),
 					archived(e.organization_id),
-					notInArray(e.status, ["queued", "scheduled", "sending"]),
+					notInArray(e.status, WAITING),
 				),
 			)
 			.orderBy(asc(b.created_at))

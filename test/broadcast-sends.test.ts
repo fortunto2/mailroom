@@ -5,6 +5,7 @@ import { localSpan, zonedInstant } from "@/lib/zoned";
 import { broadcastReport } from "@/server/broadcast-report";
 import {
 	createBroadcast,
+	duplicateBroadcast,
 	resendBroadcast,
 	runBroadcasts,
 	sendBroadcast,
@@ -156,37 +157,52 @@ describe("A/B tests", () => {
 		expect(await broadcast(b.id)).toMatchObject({ status: "sent", ab_test: { winner: 1 } });
 	});
 
-	it("holds the rest while no email of the test went out", async () => {
-		const { org, b } = await setUp(60);
+	it("stops, and says why, when no email of the test went out or is left to judge", async () => {
 		const t0 = Date.parse("2026-11-10T12:00:00Z");
-		const min = 60_000;
+		const e = schema.emails;
+		for (const gone of ["failed", "deleted"]) {
+			const { org, b } = await setUp(60);
+			await sendBroadcast(org.id, b.id, null, t0, {
+				ab_test: { subjects: ["Subject B"], metric: "opens", size: 50, wait_minutes: 60 },
+			});
+			await runBroadcasts(t0, b.id);
+			const ofTest = eq(e.broadcast_id, b.id);
+			if (gone === "failed") await db.update(e).set({ status: "failed" }).where(ofTest);
+			else await db.delete(e).where(ofTest);
+			const before = (await emailsOf(b.id)).length;
+			expect(await runBroadcasts(t0 + 61 * 60_000)).toBe(0);
+			expect(await runBroadcasts(t0 + 24 * 60 * 60_000)).toBe(0);
+			expect(await emailsOf(b.id)).toHaveLength(before);
+			expect(await broadcast(b.id)).toMatchObject({
+				status: "canceled",
+				ab_test: { winner: null },
+				error: expect.stringMatching(/no result.*send a copy/),
+			});
+			// The way on: a copy, a draft for the whole segment.
+			expect(await duplicateBroadcast(org.id, b.id)).toMatchObject({
+				status: "draft",
+				segment_id: b.segment_id,
+			});
+		}
+	});
+
+	it("gives everyone A when nobody fell in the test", async () => {
+		const { org, b } = await setUp(1);
+		const t0 = Date.parse("2026-11-10T12:00:00Z");
 		await sendBroadcast(org.id, b.id, null, t0, {
 			ab_test: { subjects: ["Subject B"], metric: "opens", size: 50, wait_minutes: 60 },
 		});
-		await runBroadcasts(t0, b.id);
-		const test = await emailsOf(b.id);
-		const e = schema.emails;
-		await db.update(e).set({ status: "failed" }).where(eq(e.broadcast_id, b.id));
-		expect(await runBroadcasts(t0 + 61 * min)).toBe(0);
-		expect(await broadcast(b.id)).toMatchObject({
-			status: "testing",
-			test_ends_at: new Date(t0 + 121 * min).toISOString(),
-			ab_test: { winner: null },
-			error: expect.stringMatching(/No email of the A\/B test went out/),
-		});
-
-		// SES's late word that one did go: it has something to go by, and the rest is sent.
-		const b1 = test.find((x) => x.variant === 1)?.id as string;
+		// Whether the one contact is in the test depends on its id: here it isn't.
 		await db
-			.update(e)
-			.set({ status: "sent", sent_at: new Date(t0).toISOString() })
-			.where(eq(e.id, b1));
-		expect(await runBroadcasts(t0 + 121 * min)).toBe(60 - test.length);
-		expect(await broadcast(b.id)).toMatchObject({
-			status: "sent",
-			ab_test: { winner: 1 },
-			error: null,
-		});
+			.update(schema.broadcasts)
+			.set({ status: "testing", queued: 0 })
+			.where(eq(schema.broadcasts.id, b.id));
+		await db
+			.update(schema.broadcasts)
+			.set({ test_ends_at: new Date(t0).toISOString() })
+			.where(eq(schema.broadcasts.id, b.id));
+		await runBroadcasts(t0 + 61 * 60_000);
+		expect(await broadcast(b.id)).toMatchObject({ status: "sent", ab_test: { winner: 0 } });
 	});
 
 	it("can't be combined with a local-time send", async () => {

@@ -788,6 +788,9 @@ async function testStats(id: string, now = Date.now()) {
 	}));
 }
 
+const NO_RESULT =
+	"The A/B test has no result: none of its emails went out. The rest weren't sent: see why, then send a copy";
+
 /** Tests that ran their time: the winner is picked (ties go to A) and the rest get it. */
 async function decideTests(now: number) {
 	const due = await db
@@ -800,32 +803,26 @@ async function decideTests(now: number) {
 		if (!ab) continue;
 		const stats = await testStats(x.id, now);
 		// The wait counts from the test's last email out: a paused or warming-up domain holds them.
-		const wait = ab.wait_minutes * 60_000;
-		const ends = Math.max(0, ...stats.map((s) => s.last_out)) + wait;
+		const ends = Math.max(0, ...stats.map((s) => s.last_out)) + ab.wait_minutes * 60_000;
 		// Only a version that went out can win.
 		const rate = (s: (typeof stats)[number]) =>
 			(ab.metric === "clicks" ? s.clicked : s.opened) / s.sent;
 		const [best] = stats
 			.filter((s) => s.sent)
 			.sort((p, q) => rate(q) - rate(p) || p.variant - q.variant);
-		// None did: the rest wait instead of getting an arbitrary version, looked at again after
-		// another wait. (A segment too small to have a test just gets A.)
-		const again = ends > now ? ends : stats.length && !best ? now + wait : null;
-		const error = "No email of the A/B test went out: the rest is on hold until one does";
-		const decided = {
-			ab_test: { ...ab, winner: best?.variant ?? 0 },
-			status: "sending" as const,
-			cursor: null,
-			error: null,
-			updated_at: iso(now),
-		};
+		// None did (or their rows are past retention): there's no result, and none will come, so
+		// it stops instead of sending an arbitrary version. (Nobody in the test: the rest get A.)
+		const next =
+			!best && x.queued
+				? { status: "canceled" as const, completed_at: iso(now), error: NO_RESULT }
+				: {
+						ab_test: { ...ab, winner: best?.variant ?? 0 },
+						status: "sending" as const,
+						cursor: null,
+					};
 		await db
 			.update(b)
-			.set(
-				again
-					? { test_ends_at: iso(again), error: best || ends > now ? null : error }
-					: decided,
-			)
+			.set(ends > now ? { test_ends_at: iso(ends) } : { ...next, updated_at: iso(now) })
 			.where(and(eq(b.id, x.id), eq(b.status, "testing")));
 	}
 }
