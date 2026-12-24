@@ -3,10 +3,11 @@ import { and, asc, eq, inArray, isNotNull, lte, or, sql } from "drizzle-orm";
 import { suppressedAmong } from "./address-checks";
 import { bareAddress } from "./aws/mime";
 import { SesError } from "./aws/ses";
+import { credentialsRefused } from "./aws-health";
 import { broadcastContent } from "./broadcasts";
 import { ALL_BROADCASTS_GROUP } from "./contacts";
 import { bump } from "./counters";
-import { batch, db, schema } from "./db";
+import { db, schema } from "./db";
 import { retrying } from "./db/retry";
 import { maxSendRate } from "./env";
 import { gzipJson } from "./gzip";
@@ -18,6 +19,7 @@ import {
 	markRefused,
 	markSent,
 	type Prepared,
+	type StoredContent,
 	storedContents,
 } from "./send";
 import { dayOf, iso } from "./time";
@@ -40,8 +42,13 @@ import { emitEvent } from "./webhooks";
 const PER_RUN = 100;
 /** A claimed email not settled in this time was left by a run that died: claimable again. */
 const CLAIM_MS = 5 * 60_000;
-/** Storage keys of emails a provider took and D1 couldn't record: their message id, by email id. */
+/**
+ * Storage keys (by email id) of emails handed to a provider and not recorded yet: "" until it
+ * answers, then its message id. What one run leaves, the next settles, without sending it again.
+ */
 const TAKEN = "taken:";
+/** How soon what couldn't be recorded is tried again. */
+const SETTLE_MS = 60_000;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -62,44 +69,86 @@ export class Dispatcher extends DurableObject {
 
 	/** Something is due now: run soon. */
 	async kick(): Promise<void> {
+		await this.wake(Date.now());
+	}
+
+	/** An email its provider took outside a run, that D1 couldn't record (send.ts): it's settled here. */
+	async note(emailId: string, messageId: string): Promise<void> {
+		await this.ctx.storage.put(TAKEN + emailId, messageId);
+		await this.wake(Date.now() + SETTLE_MS);
+	}
+
+	/** Runs at `at`, or sooner if a run was already set. */
+	private async wake(at: number): Promise<void> {
 		const current = await this.ctx.storage.getAlarm();
-		if (current === null || current > Date.now() + 1000)
-			await this.ctx.storage.setAlarm(Date.now());
+		if (current === null || current > at + 1000) await this.ctx.storage.setAlarm(at);
 	}
 
 	/**
-	 * Records an email its provider took. It never throws: an error here is the database's, not
-	 * the send's, and must not queue the email again. What D1 couldn't take is noted in this
-	 * object's own storage, and the run that next claims the email records it instead of sending.
+	 * Records an email its provider took, and lets go of the attachments kept to send it. It never
+	 * throws: an error here is the database's, not the send's, and must not queue the email again.
 	 */
-	private async recordSent(emailId: string, messageId: string): Promise<boolean> {
+	private async finish(emailId: string, messageId: string, content?: StoredContent) {
 		try {
 			await retrying(() => markSent(emailId, messageId));
-			return true;
+			await dropAttachments(
+				emailId,
+				content ?? (await storedContents([emailId])).get(emailId)?.content,
+			);
+			await this.ctx.storage.delete(TAKEN + emailId);
 		} catch (error) {
 			console.error("dispatcher: sent, but not recorded yet", emailId, error);
 			await this.ctx.storage
 				.put(TAKEN + emailId, messageId)
-				.catch((e) => console.error("dispatcher: sent email not noted", emailId, e));
-			return false;
+				.catch((e) => console.error("dispatcher: message id not noted", emailId, e));
+		}
+	}
+
+	/**
+	 * What earlier runs handed over and didn't finish. With a message id, it's recorded. Without
+	 * one, nobody knows whether the provider took it, so it fails rather than go twice (as an
+	 * interrupted immediate send does, cron.ts); SES's event, if it comes, still moves it on.
+	 */
+	private async settle(now: number): Promise<void> {
+		const open = await this.ctx.storage.list<string>({ prefix: TAKEN, limit: 90 });
+		if (!open.size) return;
+		const e = schema.emails;
+		const ids = [...open.keys()].map((k) => k.slice(TAKEN.length));
+		const rows = new Map(
+			(await db.select().from(e).where(inArray(e.id, ids))).map((r) => [r.id, r]),
+		);
+		for (const id of ids) {
+			const row = rows.get(id);
+			const messageId = open.get(TAKEN + id);
+			if (row && messageId) {
+				await this.finish(id, messageId);
+				continue;
+			}
+			if (row?.status === "sending") {
+				// Another run is still at it.
+				if ((row.locked_until ?? "") >= iso(now)) continue;
+				const why = "Interrupted before its provider answered; check the events";
+				await markRefused(row, new SesError(400, "Interrupted", why), now);
+			} else if (row && !["queued", "scheduled", "failed"].includes(row.status))
+				await dropAttachments(id, (await storedContents([id])).get(id)?.content);
+			await this.ctx.storage.delete(TAKEN + id);
 		}
 	}
 
 	async alarm(): Promise<void> {
 		const now = Date.now();
+		await this.settle(now).catch((e) => console.error("dispatcher: not settled yet", e));
 		const claimed = await claimDue(now, PER_RUN);
+		// Handed over before and not settled yet: never sent again from here. Read before the loop,
+		// so if it can't be read nothing goes.
+		const open = await this.ctx.storage.get<string>(claimed.map((r) => TAKEN + r.id));
 		const bodies = await storedContents(claimed.map((r) => r.id));
 		const stopped = await stoppedBroadcasts(claimed);
 		const warmupCounts = new Map<string, { sent: number; bounced: number }>();
 		for (const row of claimed) {
+			if (open.has(TAKEN + row.id)) continue;
+			let noted = false;
 			try {
-				// Its provider already took it, only D1 didn't hear of it: recorded, not sent again.
-				const taken = await this.ctx.storage.get<string>(TAKEN + row.id);
-				if (taken) {
-					if (await this.recordSent(row.id, taken))
-						await this.ctx.storage.delete(TAKEN + row.id);
-					continue;
-				}
 				// A broadcast canceled (or deleted) after this email was queued: it doesn't go.
 				if (row.broadcast_id && stopped.has(row.broadcast_id)) {
 					await cancelClaimed(row.id, now);
@@ -158,16 +207,21 @@ export class Dispatcher extends DurableObject {
 					await suppressClaimed(row, left, Date.now());
 					continue;
 				}
+				// Noted before it goes: if nothing after this can be written, it still isn't resent.
+				await this.ctx.storage.put(TAKEN + row.id, "");
+				noted = true;
 				const messageId = await deliver(ctx, row, stored.content);
-				const recorded = await this.recordSent(row.id, messageId);
+				await this.finish(row.id, messageId, stored.content);
 				if (warmupKey) {
 					const c = warmupCounts.get(warmupKey);
 					if (c) c.sent += 1;
 				}
-				// Attachments were only kept to send: the dashboard needs the rest.
-				if (recorded && stored.content.attachments?.length)
-					await dropAttachments(row.id, stored.content);
 			} catch (error) {
+				// It didn't go, so the note goes first (left behind, the next run clears it).
+				if (noted)
+					await this.ctx.storage
+						.delete(TAKEN + row.id)
+						.catch((e) => console.error("dispatcher: note not cleared", row.id, e));
 				const outcome = await markRefused(row, error, now);
 				if (outcome === "retry") {
 					console.warn("dispatcher: transient send failure, retrying", row.id, error);
@@ -178,6 +232,8 @@ export class Dispatcher extends DurableObject {
 		}
 		const next = claimed.length === PER_RUN ? Date.now() : await nextDue();
 		if (next !== null) await this.ctx.storage.setAlarm(Math.max(next, Date.now()));
+		if ((await this.ctx.storage.list({ prefix: TAKEN, limit: 1 })).size)
+			await this.wake(Date.now() + SETTLE_MS);
 	}
 }
 
@@ -230,15 +286,19 @@ async function leftSince(row: EmailRow): Promise<string | null> {
 	return suppressed[address] ?? (group ? `unsubscribed (${group})` : null);
 }
 
-/** A claimed email whose recipient left: recorded as suppressed, the same as one never queued. */
+/**
+ * A claimed email whose recipient left: recorded as suppressed, the same as one never queued. The
+ * row, the counters and the webhooks go in together or not at all (then it's tried again).
+ */
 async function suppressClaimed(row: EmailRow, reason: string, now: number) {
 	const e = schema.emails;
 	const address = bareAddress(row.to[0] ?? "").toLowerCase();
 	const error = `${address}: ${reason}`;
-	const [done] = await db
+	const suppressed = db
 		.update(e)
 		.set({
-			status: "suppressed",
+			// Not this run's any more: a status can't be null, so nothing is written.
+			status: sql`CASE WHEN ${e.status} = 'sending' THEN 'suppressed' END`,
 			dropped: { [address]: reason },
 			error,
 			send_at: null,
@@ -246,11 +306,11 @@ async function suppressClaimed(row: EmailRow, reason: string, now: number) {
 			last_event: "suppressed",
 			last_event_at: iso(now),
 		})
-		.where(and(eq(e.id, row.id), eq(e.status, "sending")))
-		.returning({ id: e.id });
-	if (!done) return;
-	await batch(bump(row.organization_id, dayOf(now), row.from, "suppressed"));
-	await emitEvent(row.organization_id, "email.suppressed", row.id, { reason: error }, now);
+		.where(eq(e.id, row.id));
+	await emitEvent(row.organization_id, "email.suppressed", row.id, { reason: error }, now, null, [
+		suppressed,
+		...bump(row.organization_id, dayOf(now), row.from, "suppressed"),
+	]);
 }
 
 /** Of the claimed emails' broadcasts, those canceled or deleted since (read fresh, not cached). */
@@ -310,6 +370,11 @@ export async function keepForRetry(p: Prepared, error: unknown): Promise<unknown
 	const bytes = await gzipJson({ ...p.content, attachments: p.files });
 	if (bytes.byteLength > MAX_QUEUED_BYTES) {
 		const message = error instanceof Error ? error.message : String(error);
+		// This email fails, but the account's keys are what's wrong: the admins hear of it.
+		if (error instanceof SesError && error.credentials)
+			await credentialsRefused(p.row.organization_id, message).catch((e) =>
+				console.error("send: credentials error not kept", e),
+			);
 		return new SesError(
 			400,
 			"AttachmentsTooLarge",
@@ -325,7 +390,9 @@ export async function keepForRetry(p: Prepared, error: unknown): Promise<unknown
 	return error;
 }
 
-async function dropAttachments(emailId: string, content: { attachments?: unknown }) {
+/** Attachments are only kept to send: the dashboard needs the rest. */
+async function dropAttachments(emailId: string, content: StoredContent | undefined) {
+	if (!content?.attachments?.length) return;
 	const { attachments: _sent, ...rest } = content;
 	await db
 		.update(schema.emailBodies)
@@ -337,6 +404,13 @@ const stub = () => {
 	const ns = (env as unknown as { DISPATCHER: DurableObjectNamespace<Dispatcher> }).DISPATCHER;
 	return ns.get(ns.idFromName("dispatcher"));
 };
+
+/** An immediate send its provider took and D1 couldn't record. Never throws: the email has gone. */
+export async function noteSent(emailId: string, messageId: string): Promise<void> {
+	await stub()
+		.note(emailId, messageId)
+		.catch((e) => console.error("send: sent, and noted nowhere", emailId, messageId, e));
+}
 
 /**
  * Wakes the Dispatcher (after queueing emails, and from the cron). Never throws: the emails are

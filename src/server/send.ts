@@ -883,11 +883,11 @@ export async function createEmails(
 				{ ...p.content, attachments: p.files },
 				o,
 			);
-			// SES has it: a database error now must not queue it again. Left as sending, SES's
-			// Send event moves it on, or the cron settles it (settleInterrupted).
-			await retrying(() => markSent(row.id, messageId)).catch((error) =>
-				console.error("send: sent, but not recorded", row.id, error),
-			);
+			// It's gone, whatever the database says: the Dispatcher records what couldn't be.
+			await retrying(() => markSent(row.id, messageId)).catch(async (error) => {
+				console.error("send: sent, but not recorded yet", row.id, error);
+				await (await import("./dispatcher")).noteSent(row.id, messageId);
+			});
 			results.push({ id: row.id, status: "sent" });
 		} catch (refused) {
 			// The record of an immediate send has no attachments: kept now, for the retry (or, too

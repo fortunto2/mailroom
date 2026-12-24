@@ -1,9 +1,11 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import { eq, inArray, sql } from "drizzle-orm";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { defaultCredentialsError } from "@/server/aws-health";
 import { db, schema } from "@/server/db";
 import { claimDue, type Dispatcher } from "@/server/dispatcher";
 import { createEmails, MAX_ATTEMPTS, parseSend, storedContent } from "@/server/send";
+import { setSetting } from "@/server/settings";
 import { addSuppression } from "@/server/suppressions";
 import { saveBrandTransport } from "@/server/transports";
 import { fakeOutside, seedOrg, uid } from "./helpers";
@@ -318,6 +320,14 @@ describe("sending", () => {
 		const [large] = await send("c@cliente.test", btoa(big), "photo.raw");
 		expect(large?.status).toBe("failed");
 		expect(large?.error?.message).toContain("too large to keep for a retry");
+
+		// Refused keys fail it as well, and are still reported as the account's problem.
+		await setSetting("aws_credentials_error", "");
+		aws.failNext(403, "AccessDeniedException");
+		const [denied] = await send("d@cliente.test", btoa(big), "photo.raw");
+		expect(denied?.status).toBe("failed");
+		expect((await defaultCredentialsError())?.message).toContain("AccessDenied");
+		await setSetting("aws_credentials_error", "");
 	});
 
 	it("hands attachments and inline images to Resend and Postmark", async () => {
@@ -365,48 +375,134 @@ describe("sending", () => {
 		]);
 	});
 
-	it("never sends again what SES took when the database couldn't record it", async () => {
-		const aws = fakeOutside();
-		const org = await seedOrg();
-		const input = (to: string) =>
-			parseSend({ from: `a@${org.domain}`, to, subject: "s", text: "t" });
-		const sentTo = (to: string) =>
+	describe("when a provider took it and the database can't record it", () => {
+		const alarm = () => runInDurableObject(dispatcher(), (o: Dispatcher) => o.alarm());
+		const sentTo = (aws: ReturnType<typeof fakeOutside>, to: string) =>
 			aws.sends.filter((s) => JSON.stringify(s.body.Destination).includes(to)).length;
-		// D1 refuses SES's message id, and nothing else.
-		await db.run(
-			sql.raw(
-				"CREATE TRIGGER no_message_id BEFORE UPDATE OF message_id ON emails WHEN NEW.message_id IS NOT NULL BEGIN SELECT RAISE(ABORT, 'database down'); END",
-			),
-		);
-		let queued: string;
-		try {
-			const [now] = await createEmails(org.id, [input("now@cliente.test")]);
-			expect(now?.status).toBe("sent");
-			expect(await emailRow(now?.id as string)).toMatchObject({
-				status: "sending",
-				send_at: null,
-			});
-			const [later] = await createEmails(org.id, [input("later@cliente.test")], {
-				queue: true,
-			});
-			queued = later?.id as string;
-			await runInDurableObject(dispatcher(), (o: Dispatcher) => o.alarm());
-			expect(sentTo("later@cliente.test")).toBe(1);
-			expect((await emailRow(queued))?.status).toBe("sending");
-		} finally {
-			await db.run(sql.raw("DROP TRIGGER no_message_id"));
+		const attached = [{ filename: "invoice.txt", content: btoa("Total: 120.00") }];
+
+		/** While `run` goes, D1 refuses message ids and nothing else. */
+		async function unrecorded<T>(run: () => Promise<T>): Promise<T> {
+			await db.run(
+				sql.raw(
+					"CREATE TRIGGER no_message_id BEFORE UPDATE OF message_id ON emails WHEN NEW.message_id IS NOT NULL BEGIN SELECT RAISE(ABORT, 'database down'); END",
+				),
+			);
+			try {
+				return await run();
+			} finally {
+				await db.run(sql.raw("DROP TRIGGER no_message_id"));
+			}
 		}
-		// Its claim runs out: the next run records it instead of sending it.
-		await db
-			.update(schema.emails)
-			.set({ locked_until: new Date(Date.now() - 1000).toISOString() })
-			.where(eq(schema.emails.id, queued));
-		await runInDurableObject(dispatcher(), (o: Dispatcher) => o.alarm());
-		const row = await emailRow(queued);
-		expect(row?.status).toBe("sent");
-		expect(row?.message_id).toMatch(/^0100-fake-/);
-		expect(sentTo("now@cliente.test")).toBe(1);
-		expect(sentTo("later@cliente.test")).toBe(1);
+
+		/** A queued email with an attachment, sent by a run that couldn't record it. */
+		async function sentUnrecorded(to: string) {
+			const aws = fakeOutside();
+			const org = await seedOrg();
+			const id = await unrecorded(async () => {
+				const [r] = await createEmails(
+					org.id,
+					[
+						parseSend({
+							from: `a@${org.domain}`,
+							to,
+							subject: "s",
+							text: "t",
+							attachments: attached,
+						}),
+					],
+					{ queue: true },
+				);
+				await alarm();
+				return r?.id as string;
+			});
+			expect(sentTo(aws, to)).toBe(1);
+			expect((await emailRow(id))?.status).toBe("sending");
+			expect((await storedContent(id))?.content.attachments).toHaveLength(1);
+			return { aws, id };
+		}
+
+		it("records it on the next run, never sends it again, and lets its files go", async () => {
+			const { aws, id } = await sentUnrecorded("later@cliente.test");
+			await alarm();
+			const row = await emailRow(id);
+			expect(row?.status).toBe("sent");
+			expect(row?.message_id).toMatch(/^0100-fake-/);
+			expect((await storedContent(id))?.content.attachments).toBeUndefined();
+			expect(sentTo(aws, "later@cliente.test")).toBe(1);
+		});
+
+		it("lets its files go too when SES's event settled it first", async () => {
+			const { id } = await sentUnrecorded("event@cliente.test");
+			await db
+				.update(schema.emails)
+				.set({ status: "delivered", sent_at: new Date().toISOString() })
+				.where(eq(schema.emails.id, id));
+			await alarm();
+			expect((await emailRow(id))?.status).toBe("delivered");
+			expect((await storedContent(id))?.content.attachments).toBeUndefined();
+		});
+
+		it("fails it rather than send it twice when its message id can't be noted either", async () => {
+			const refuseIds = await runInDurableObject(dispatcher(), (_o: Dispatcher, state) => {
+				const put = state.storage.put.bind(state.storage) as (
+					k: string,
+					v: unknown,
+				) => Promise<void>;
+				return vi.spyOn(state.storage, "put").mockImplementation((async (
+					k: string,
+					v: unknown,
+				) => {
+					if (v) throw new Error("storage down");
+					await put(k, v);
+				}) as unknown as typeof state.storage.put);
+			});
+			const { aws, id } = await sentUnrecorded("twice@cliente.test").finally(() =>
+				refuseIds.mockRestore(),
+			);
+			// Its claim runs out, which used to be enough for the next run to send it.
+			await db
+				.update(schema.emails)
+				.set({ locked_until: new Date(Date.now() - 1000).toISOString() })
+				.where(eq(schema.emails.id, id));
+			await alarm();
+			expect(sentTo(aws, "twice@cliente.test")).toBe(1);
+			expect(await emailRow(id)).toMatchObject({
+				status: "failed",
+				error: expect.stringMatching(/Interrupted before its provider answered/),
+			});
+		});
+
+		it("records an immediate send too, on a provider that sends no events", async () => {
+			const message = `resend-${uid()}`;
+			fakeOutside({
+				extra: (url) =>
+					url.host === "api.resend.com" ? Response.json({ id: message }) : undefined,
+			});
+			const org = await seedOrg();
+			await saveBrandTransport(org.id, {
+				provider: "resend",
+				api_key: "key_123456",
+				enabled: true,
+			});
+			const [r] = await unrecorded(() =>
+				createEmails(org.id, [
+					parseSend({
+						from: `a@${org.domain}`,
+						to: "now@cliente.test",
+						subject: "s",
+						text: "t",
+					}),
+				]),
+			);
+			expect(r?.status).toBe("sent");
+			expect((await emailRow(r?.id as string))?.status).toBe("sending");
+			await alarm();
+			expect(await emailRow(r?.id as string)).toMatchObject({
+				status: "sent",
+				message_id: `resend:${message}`,
+			});
+		});
 	});
 
 	it("validates like Resend", () => {

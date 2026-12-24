@@ -1,5 +1,5 @@
 import { env, runInDurableObject } from "cloudflare:test";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { localSpan, zonedInstant } from "@/lib/zoned";
 import { broadcastReport } from "@/server/broadcast-report";
@@ -326,5 +326,48 @@ describe("a queued broadcast on its way out", () => {
 			["c002@guest.test", "suppressed", "c002@guest.test: suppressed (manual)"],
 			["c003@guest.test", "sent", null],
 		]);
+	});
+
+	it("counts and reports a late suppression even if the database fails halfway", async () => {
+		const s = await setUpQueued(1);
+		const hook = `wh_${s.org.id}`;
+		await db.insert(schema.webhooks).values({
+			id: hook,
+			organization_id: s.org.id,
+			url: "https://hooks.test/in",
+			secret: "whsec_dGVzdA==",
+			events: ["email.suppressed"],
+			created_at: new Date().toISOString(),
+		});
+		await addSuppression(s.org.id, "c000@guest.test");
+		const counted = async () =>
+			(
+				await db
+					.select({ n: schema.dailyStats.suppressed })
+					.from(schema.dailyStats)
+					.where(eq(schema.dailyStats.organization_id, s.org.id))
+			).reduce((n, r) => n + r.n, 0);
+		const told = () =>
+			db
+				.select()
+				.from(schema.webhookDeliveries)
+				.where(eq(schema.webhookDeliveries.webhook_id, hook));
+		await db.run(
+			sql`CREATE TRIGGER no_stats BEFORE INSERT ON daily_stats BEGIN SELECT RAISE(ABORT, 'database down'); END`,
+		);
+		try {
+			await makeDue(0);
+			await dispatch();
+		} finally {
+			await db.run(sql`DROP TRIGGER no_stats`);
+		}
+		expect((await emailsOf(s.b.id))[0]?.status).toBe("queued");
+		expect(await told()).toHaveLength(0);
+		await makeDue(0);
+		await dispatch();
+		expect((await emailsOf(s.b.id))[0]?.status).toBe("suppressed");
+		expect(await counted()).toBe(1);
+		expect(await told()).toHaveLength(1);
+		expect(sentBy(s)).toEqual([]);
 	});
 });

@@ -2,7 +2,7 @@ import { waitUntil } from "cloudflare:workers";
 import { and, asc, eq, gte, inArray, lte, sql } from "drizzle-orm";
 import { utf8Base64 } from "./aws/mime";
 import { orgOf } from "./brands";
-import { batch, db, schema } from "./db";
+import { batch, db, type Statement, schema } from "./db";
 import { iso } from "./time";
 
 /**
@@ -160,12 +160,17 @@ export async function emitEvent(
 	data: Record<string, unknown>,
 	now = Date.now(),
 	email?: EmailSummary | null,
+	/** What the event tells of, written with its deliveries in one transaction. */
+	commit: Statement[] = [],
 ) {
 	// A brand's events go to its organization's webhooks (not to an inbox's own: those get only
 	// their inbox's conversation events, emitInboxEvent).
 	const org = await orgOf(organizationId);
 	const hooks = (await hooksOf(org)).filter((h) => h.events.includes(type) && !h.inbox_id);
-	if (!hooks.length) return;
+	if (!hooks.length) {
+		await batch(commit);
+		return;
+	}
 	const summary =
 		email ??
 		(await db
@@ -195,7 +200,7 @@ export async function emitEvent(
 			now,
 		),
 	);
-	await queue(hooks, emailId, type, payload, now);
+	await queue(hooks, emailId, type, payload, now, commit);
 }
 
 /**
@@ -234,6 +239,7 @@ async function queue(
 	type: string,
 	payload: string,
 	now: number,
+	commit: Statement[] = [],
 ) {
 	const rows = hooks.map((h) => ({
 		id: `msg_${crypto.randomUUID().replace(/-/g, "")}`,
@@ -249,11 +255,10 @@ async function queue(
 		created_at: iso(now),
 	}));
 	// Each webhook_deliveries row binds 9 parameters: chunk at 10 rows (90 <= D1's 100 limit).
-	const inserts = [];
+	const inserts: Statement[] = [];
 	for (let i = 0; i < rows.length; i += 10)
 		inserts.push(db.insert(schema.webhookDeliveries).values(rows.slice(i, i + 10)));
-	if (inserts.length === 1) await inserts[0];
-	else if (inserts.length > 1) await batch(inserts);
+	await batch([...commit, ...inserts]);
 	const attempt = Promise.all(
 		rows.map((r) => {
 			const hook = hooks.find((h) => h.id === r.webhook_id);
