@@ -6,11 +6,11 @@ import { bump } from "./counters";
 import { batch, db, raw, schema } from "./db";
 import { retrying } from "./db/retry";
 import type { EmailStatus } from "./db/schema";
+import { cfg } from "./env";
 import { markDelivered } from "./mailbox-checks";
 import { brandsOfOrganization, ownAccountByTopic } from "./org-aws";
 import { getSetting, setSetting } from "./settings";
 import { advanceStatus } from "./status";
-import { isSecretMail } from "./system-email";
 import { dayOf, iso } from "./time";
 import { emitEvent, type WebhookEvent } from "./webhooks";
 
@@ -146,6 +146,37 @@ const firstRecipient = (e: SesEvent) =>
 	e.delivery?.recipients?.[0] ??
 	e.deliveryDelay?.delayedRecipients?.[0]?.emailAddress ??
 	null;
+
+/**
+ * On a `secret` email sent through SES: its events aren't any organization's (isSecretMail).
+ * Kept here, not in system-email.ts: that one imports send.ts, which imports this file.
+ */
+export const SECRET_TAG = "mailroom_secret";
+
+/**
+ * The tag's value for this recipient, signed: someone sending over SMTP can add any tag, and with
+ * this one made up their emails, bounces and complaints would go unseen.
+ */
+export async function secretMark(to: string) {
+	const key = await crypto.subtle.importKey(
+		"raw",
+		new TextEncoder().encode(
+			`system-email:${(cfg() as { BETTER_AUTH_SECRET?: string }).BETTER_AUTH_SECRET ?? ""}`,
+		),
+		{ name: "HMAC", hash: "SHA-256" },
+		false,
+		["sign"],
+	);
+	const address = new TextEncoder().encode(bareAddress(to).toLowerCase());
+	const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, address));
+	return [...mac].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** Whether an SES event is about one of our `secret` emails. */
+async function isSecretMail(mail?: { destination?: string[]; tags?: Record<string, string[]> }) {
+	const mark = mail?.tags?.[SECRET_TAG]?.[0];
+	return !!mark && mark === (await secretMark(mail?.destination?.[0] ?? ""));
+}
 
 /** The email an event is about (and its organization), recording an SMTP-sent one. */
 async function emailOf(e: SesEvent, now: number, brands?: string[]) {
