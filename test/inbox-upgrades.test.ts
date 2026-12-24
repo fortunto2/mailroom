@@ -9,6 +9,7 @@ import {
 	summarizeConversationWithAi,
 } from "@/server/ai";
 import { createAutomation, simulateAutomation } from "@/server/automations";
+import { openRoomSocket } from "@/server/chat-room";
 import { createProperty, upsertContact } from "@/server/contacts";
 import {
 	bulkUpdateConversations,
@@ -17,6 +18,7 @@ import {
 	startConversation,
 } from "@/server/conversations";
 import { sender } from "@/server/inbox-api";
+import { notifyInboxChange } from "@/server/inbox-live";
 import { memberActor } from "@/server/inboxes";
 import { fakeOutside, seedOrg, uid } from "./helpers";
 
@@ -75,6 +77,42 @@ describe("Inbox upgrades, AI Copilot, and Automation dry-run", () => {
 
 		const full = await getConversation(actor, c1.id);
 		expect(full.timeline.filter((t) => t.type === "reply")).toHaveLength(2);
+	});
+
+	it("dots the digits of a new email's subject for a teammate who can't see codes", async () => {
+		const org = await seedOrg();
+		const join = async (masked: boolean) => {
+			const res = await openRoomSocket(
+				`org:${org.id}`,
+				new Request("https://mailroom.test/inbox-live", {
+					headers: {
+						upgrade: "websocket",
+						"x-chat-role": "team",
+						"x-chat-user": masked ? "user_masked" : "user_full",
+						"x-chat-masked": masked ? "1" : "0",
+					},
+				}),
+			);
+			const ws = res.webSocket as WebSocket;
+			ws.accept();
+			const got: { type: string; subject?: string }[] = [];
+			ws.addEventListener("message", (e) => {
+				got.push(JSON.parse(e.data as string));
+			});
+			return { ws, subject: () => got.find((e) => e.type === "inbox.changed")?.subject };
+		};
+		const masked = await join(true);
+		const full = await join(false);
+		await notifyInboxChange(org.id, {
+			kind: "inbound",
+			conversation_id: "conv_1",
+			subject: "482913 is your code",
+			unread: true,
+		});
+		await vi.waitFor(() => expect(full.subject()).toBe("482913 is your code"));
+		await vi.waitFor(() => expect(masked.subject()).toBe("•••••• is your code"));
+		masked.ws.close();
+		full.ws.close();
 	});
 
 	it("encrypts BYO AI keys, drafts replies, summarizes threads, and polishes text", async () => {

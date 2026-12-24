@@ -24,18 +24,19 @@ interface Attached {
 	viewing?: string | null;
 	/** Which conversation this team member is actively typing a reply in. */
 	typingIn?: string | null;
-	/** A team member without emails:unmasked: runs of 4+ digits in text arrive as dots. */
+	/** A team member without emails:unmasked: runs of 4+ digits in text or a subject arrive as dots. */
 	masked?: boolean;
 }
 
 const dots = (s: string) => s.replace(/\d{4,}/g, (m) => "•".repeat(m.length));
 
-/** The event as a masked member gets it: the message's and the typing preview's text dotted. */
+/** The event as a masked member gets it: messages, typing previews and subjects dotted. */
 function maskedEvent(event: unknown): unknown {
 	if (!event || typeof event !== "object") return event;
 	const e = event as Record<string, unknown>;
 	const out: Record<string, unknown> = { ...e };
 	if (typeof e.text === "string") out.text = dots(e.text);
+	if (typeof e.subject === "string") out.subject = dots(e.subject);
 	if (e.message && typeof e.message === "object") {
 		const m = { ...(e.message as Record<string, unknown>) };
 		if (typeof m.text === "string") m.text = dots(m.text);
