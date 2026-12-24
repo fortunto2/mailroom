@@ -1,5 +1,5 @@
 import { waitUntil } from "cloudflare:workers";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { Access } from "../lib/permissions";
 import { membersWith } from "./access";
 import { logActivity } from "./activity";
@@ -74,6 +74,14 @@ export async function assertApproved(organizationId: string, x: Broadcast) {
 			: "This organization sends only approved broadcasts: ask for a review first",
 	);
 }
+
+/** The broadcast is still as it was read: nobody saved an edit or decided a review since. */
+export const sameVersion = (x: Broadcast) =>
+	and(
+		eq(schema.broadcasts.updated_at, x.updated_at),
+		sql`${schema.broadcasts.review} IS ${x.review}`,
+		sql`${schema.broadcasts.review_hash} IS ${x.review_hash}`,
+	);
 
 const background = (p: Promise<unknown>) => {
 	const caught = p.catch((error) => console.error("reviews: email not sent", error));

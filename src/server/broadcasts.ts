@@ -434,7 +434,7 @@ export async function sendBroadcast(
 	const why = await notReady(x);
 	if (why) throw validation(why);
 	// Every way of sending (dashboard, API, MCP, a newsletter's RSS) passes the approval check.
-	const [{ assertApproved }, { orgOf }] = await Promise.all([
+	const [{ assertApproved, sameVersion }, { orgOf }] = await Promise.all([
 		import("./reviews"),
 		import("./brands"),
 	]);
@@ -473,10 +473,15 @@ export async function sendBroadcast(
 			local_time: o.local_time ?? null,
 			updated_at: iso(now),
 		})
-		// Still a draft or not started: the cron may have begun queueing it in between.
-		.where(and(eq(b.id, id), inArray(b.status, ["draft", "scheduled"])))
+		// Only the version checked above, and only if the cron hasn't begun queueing it.
+		.where(and(eq(b.id, id), inArray(b.status, ["draft", "scheduled"]), sameVersion(x)))
 		.returning();
-	if (!row) throw new ApiError(409, "already_sent", "This broadcast was already sent");
+	if (!row)
+		throw new ApiError(
+			409,
+			"broadcast_changed",
+			"It was changed or sent in the meantime: look at it again before sending",
+		);
 	return row as Broadcast;
 }
 
