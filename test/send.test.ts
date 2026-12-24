@@ -194,7 +194,10 @@ describe("sending", () => {
 		const key = `day-${uid()}`;
 		const later = { idempotencyKey: key, now: Date.now() + 86_400_000 + 60_000 };
 		const first = await createEmails(org.id, inputs("a", "b", "c"), { idempotencyKey: key });
-		const [other] = await createEmails(org.id, inputs("d"), { idempotencyKey: `${key}#9` });
+		const [other] = await createEmails(org.id, inputs("d"), {
+			idempotencyKey: `${key}#9`,
+			now: later.now,
+		});
 		// Reused for a shorter batch, then replayed.
 		const second = await createEmails(org.id, inputs("a", "b"), later);
 		expect(second).toHaveLength(2);
@@ -204,6 +207,13 @@ describe("sending", () => {
 		);
 		for (const f of first) expect((await emailRow(f.id))?.idempotency_key).toBeNull();
 		expect((await emailRow(other?.id as string))?.idempotency_key).toBe(`${key}#9`);
+		// One whose first key was freed alone, as it used to be, isn't stuck.
+		await db
+			.update(schema.emails)
+			.set({ idempotency_key: null })
+			.where(eq(schema.emails.id, second[0]?.id as string));
+		const next = { idempotencyKey: key, now: later.now + 86_400_000 + 60_000 };
+		expect(await createEmails(org.id, inputs("a", "b"), next)).toHaveLength(2);
 	});
 
 	it("queues a batch of 150 and the Dispatcher sends each exactly once", async () => {
@@ -647,13 +657,14 @@ describe("sending", () => {
 			expect(asked).toHaveLength(1);
 		});
 
-		it("asks Resend again there and then, and nobody else once the brand has changed provider", async () => {
+		/** An email queued for a brand on Resend, which answers as `answer` says. */
+		async function viaResend(answer: () => Response) {
 			const asked: string[] = [];
 			const aws = fakeOutside({
 				extra: (url) => {
 					if (url.host !== "api.resend.com" && url.host !== "api.postmarkapp.com") return;
 					asked.push(url.host);
-					throw new DOMException("The operation timed out", "TimeoutError");
+					return answer();
 				},
 			});
 			const org = await seedOrg();
@@ -669,19 +680,53 @@ describe("sending", () => {
 			});
 			const id = r?.id as string;
 			await alarm();
-			expect(asked).toEqual(Array(3).fill("api.resend.com"));
+			const again = async () => {
+				await due(id);
+				await alarm();
+				return emailRow(id);
+			};
+			return { aws, asked, via, id, again };
+		}
+		const timeout = () => {
+			throw new DOMException("The operation timed out", "TimeoutError");
+		};
+		const mayHaveGone = { status: "failed", error: expect.stringMatching(/may have gone/) };
+
+		it.each([
+			["no answer", timeout],
+			["a server error", () => new Response("bad gateway", { status: 502 })],
+		])("after %s from Resend, no other provider sends it", async (_, answer) => {
+			const { aws, asked, via, id, again } = await viaResend(answer);
+			expect((await emailRow(id))?.status).toBe("queued");
 			await via("postmark");
-			await due(id);
-			await alarm();
+			await again();
 			await via("ses");
-			await due(id);
-			await alarm();
-			expect(asked).toHaveLength(3);
+			expect(await again()).toMatchObject(mayHaveGone);
+			expect(asked).toEqual(["api.resend.com"]);
 			expect(aws.sends).toHaveLength(0);
-			expect(await emailRow(id)).toMatchObject({
-				status: "failed",
-				error: expect.stringMatching(/may have gone/),
-			});
+		});
+
+		it("outlasts a short outage of Resend, and gives up once Resend forgets the key", async () => {
+			let up = false;
+			const answer = () => (up ? Response.json({ id: `m-${uid()}` }) : timeout());
+			const short = await viaResend(answer);
+			expect((await short.again())?.status).toBe("queued");
+			up = true;
+			expect((await short.again())?.status).toBe("sent");
+			expect(short.asked).toHaveLength(3);
+
+			up = false;
+			const long = await viaResend(answer);
+			const error = (await emailRow(long.id))?.error as string;
+			const yesterday = new Date(Date.now() - 86_400_000).toISOString();
+			await db
+				.update(schema.emails)
+				.set({ error: error.replace(/\S+Z(?=: )/, yesterday) })
+				.where(eq(schema.emails.id, long.id));
+			up = true;
+			await long.again();
+			expect(await long.again()).toMatchObject(mayHaveGone);
+			expect(long.asked).toHaveLength(1);
 		});
 
 		it("sends one whose run died before the provider was asked", async () => {

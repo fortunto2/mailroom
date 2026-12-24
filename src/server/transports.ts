@@ -99,8 +99,14 @@ export interface ExternalSendPayload {
 	attachments?: MimeAttachment[];
 }
 
-/** How many times Resend is asked for an answer that got lost. */
-const RESEND_TRIES = 3;
+/** How long Resend is asked again for a lost answer: it knows an email's key for 24 hours. */
+const RESEND_KNOWS_MS = 23 * 3_600_000;
+
+/** Kept as the email's error while it waits to be asked for again, and read back on that try. */
+const unanswered = (since: string) =>
+	`Resend gave no answer, first asked ${since}: it may have gone, so only Resend is asked again`;
+const unansweredSince = (error: string | null | undefined) =>
+	/^Resend gave no answer, first asked (\S+Z): /.exec(error ?? "")?.[1];
 
 /**
  * If the brand has an active non-SES transport (Resend or Postmark), sends via its HTTP API
@@ -109,16 +115,33 @@ const RESEND_TRIES = 3;
 export async function sendViaExternalTransport(
 	brandId: string,
 	payload: ExternalSendPayload,
-	/** The email's id, the same on every try, and what runs right before the provider is asked. */
-	o: { id: string; asking?: () => Promise<void> },
+	/**
+	 * The email's id (the same on every try), what its last try left as its error, and what runs
+	 * right before the provider is asked.
+	 */
+	o: { id: string; error?: string | null; asking?: () => Promise<void> },
 ): Promise<string | null> {
 	const row = await getBrandTransport(brandId);
+	// Resend may already have sent it: only the same account, while it knows the key, can be asked
+	// without sending it twice.
+	const since = unansweredSince(o.error);
+	if (
+		since &&
+		(!row?.enabled ||
+			row.provider !== "resend" ||
+			row.updated_at > since ||
+			Date.now() - Date.parse(since) > RESEND_KNOWS_MS)
+	) {
+		await o.asking?.();
+		throw new NoAnswerError("Resend");
+	}
 	if (!row?.enabled || row.provider === "ses" || !row.api_key_encrypted) return null;
 
 	const apiKey = await decryptSecret(row.api_key_encrypted);
+	const asked = since ?? new Date().toISOString();
 	await o.asking?.();
 	if (row.provider === "resend") {
-		const request = {
+		const res = await fetch("https://api.resend.com/emails", {
 			method: "POST",
 			headers: {
 				authorization: `Bearer ${apiKey}`,
@@ -148,25 +171,20 @@ export async function sendViaExternalTransport(
 						}
 					: {}),
 			}),
-		};
-		// A lost answer is asked for again here, under the same key and with the same account, so it
-		// doesn't send twice. Never later: by then the brand may send through another provider.
-		let res: Response | null = null;
-		let lost: unknown;
-		for (let n = 0; n < RESEND_TRIES && !res; n++) {
-			if (n) await new Promise((done) => setTimeout(done, 1000));
-			try {
-				res = await fetch("https://api.resend.com/emails", request);
-			} catch (error) {
-				lost = error;
-			}
-		}
-		if (!res) throw new NoAnswerError("Resend", lost);
+		}).catch((error) => {
+			console.error("transports: no answer from Resend", o.id, error);
+			throw new ApiError(502, "transport_error", unanswered(asked));
+		});
 		if (!res.ok) {
 			const msg = await res.text().catch(() => res.statusText);
+			// It may have taken it all the same (or be still at it).
+			if (res.status >= 500 || msg.includes("concurrent_idempotent_requests"))
+				throw new ApiError(502, "transport_error", unanswered(asked));
+			if (since && res.status === 429)
+				throw new ApiError(502, "transport_error", unanswered(since));
 			// An earlier try may have gone, whatever this one is told; or it did, as another letter.
-			if (lost || (res.status === 409 && msg.includes("invalid_idempotent_request")))
-				throw new NoAnswerError("Resend", lost);
+			if (since || msg.includes("invalid_idempotent_request"))
+				throw new NoAnswerError("Resend");
 			throw new ApiError(
 				502,
 				"transport_error",
