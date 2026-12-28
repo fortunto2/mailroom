@@ -219,10 +219,16 @@ describe("live segments", () => {
 			.update(schema.contacts)
 			.set({ properties: { city: "Puebla", plan: "free" } })
 			.where(eq(schema.contacts.id, eva.id));
-		await db
-			.update(schema.segments)
-			.set({ refreshed_at: iso(Date.now() - 20 * 60_000) })
-			.where(eq(schema.segments.id, s.id));
+		const age = (ms: number) =>
+			db
+				.update(schema.segments)
+				.set({ refreshed_at: iso(Date.now() - ms) })
+				.where(eq(schema.segments.id, s.id));
+		// Fork: the window is 3 hours, so 2 hours old isn't stale yet.
+		await age(2 * 3600_000);
+		await refreshLiveSegments();
+		expect(await members(s.id)).toEqual([ana.id, eva.id].sort());
+		await age(3 * 3600_000);
 		expect(await refreshLiveSegments()).toBeGreaterThanOrEqual(1);
 		expect(await members(s.id)).toEqual([ana.id]);
 		// Back to a list: its members stay, and it can be changed by hand again.

@@ -12,7 +12,7 @@ import { iso } from "./time";
  *
  * Members are kept in contact_segments like any segment's, so broadcasts, campaigns,
  * newsletters, counts and automations use them unchanged. They're worked out again every
- * 15 minutes by the cron, before a broadcast to the segment starts, and when someone opens it;
+ * 3 hours by the cron (Fork: upstream does it every 15 minutes), before a broadcast to the segment starts, and when someone opens it;
  * whoever starts matching joins it (and "joins a segment" automations start for them), whoever
  * stops matching leaves. Rules compile to one SQL query over the brand's contacts, except
  * engagement, which is scored in code and joined in after.
@@ -441,7 +441,11 @@ export async function freshSegment(brand: string, id: string, maxAgeMs = 60_000,
 	return s;
 }
 
-/** The cron: every live segment not refreshed in the last 15 minutes, oldest first. */
+// Fork: 3 hours, not upstream's 15 minutes. A property rule reads every contact of the brand, so
+// 76 segments over 187,652 contacts read 1.4B D1 rows a day (Rustam, 2026-12-28).
+const CRON_REFRESH_MS = 3 * 3600_000;
+
+/** The cron: every live segment not refreshed in the last 3 hours, oldest first. */
 export async function refreshLiveSegments(now = Date.now(), max = 25) {
 	const due = await db
 		.select()
@@ -449,7 +453,7 @@ export async function refreshLiveSegments(now = Date.now(), max = 25) {
 		.where(
 			and(
 				isNotNull(schema.segments.rules),
-				sql`(${schema.segments.refreshed_at} IS NULL OR ${schema.segments.refreshed_at} < ${iso(now - 14 * 60_000)})`,
+				sql`(${schema.segments.refreshed_at} IS NULL OR ${schema.segments.refreshed_at} < ${iso(now - CRON_REFRESH_MS + 60_000)})`,
 			),
 		)
 		.orderBy(sql`${schema.segments.refreshed_at} IS NOT NULL, ${schema.segments.refreshed_at}`)
