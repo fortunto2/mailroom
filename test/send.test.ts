@@ -582,6 +582,13 @@ describe("sending", () => {
 			expect(aws.sends).toHaveLength(1);
 			expect((await emailRow(id))?.status).toBe("sending");
 			await alarm();
+			// Written days before (scheduled, say), it still waits for the event from this try.
+			await db
+				.update(schema.emails)
+				.set({ created_at: new Date(Date.now() - 3 * 86_400_000).toISOString() })
+				.where(eq(schema.emails.id, id));
+			await settleQuery(Date.now());
+			expect((await emailRow(id))?.status).toBe("sending");
 			await cron();
 			expect(aws.sends).toHaveLength(1);
 			expect(await emailRow(id)).toMatchObject({
@@ -631,6 +638,51 @@ describe("sending", () => {
 					error: expect.stringMatching(/check the events/),
 				});
 			expect(aws.sends).toHaveLength(0);
+		});
+
+		it("asks nobody again for one whose lost answer an older version noted", async () => {
+			const { asked, id } = await viaResend(timeout);
+			const row = await emailRow(id);
+			// The version before wrote no settings, and gave Resend another key.
+			await db
+				.update(schema.emails)
+				.set({ error: row?.error?.replace(/ \(settings of \S*\)/, "") })
+				.where(eq(schema.emails.id, id));
+			await due(id);
+			await alarm();
+			await cron();
+			expect(await emailRow(id)).toMatchObject(mayHaveGone);
+			expect(asked).toHaveLength(1);
+		});
+
+		it.each([
+			["cut off", '{"Messages":[{'],
+			["without a list", "{}"],
+			["without an id", '{"Messages":[{}]}'],
+		])("doesn't take Postmark's answer %s for never having had it", async (_, answer) => {
+			let posts = 0;
+			fakeOutside({
+				extra: async (url) => {
+					if (url.host !== "api.postmarkapp.com") return;
+					if (url.pathname === "/messages/outbound") return new Response(answer);
+					posts++;
+					return timeout();
+				},
+			});
+			const org = await seedOrg();
+			await transports.saveBrandTransport(org.id, {
+				provider: "postmark",
+				api_key: "key_123456",
+				enabled: true,
+			});
+			const [r] = await createEmails(org.id, [input(org.domain, "cut@cliente.test")], {
+				queue: true,
+			});
+			await alarm();
+			await due(r?.id as string);
+			await alarm();
+			expect(posts).toBe(1);
+			expect((await emailRow(r?.id as string))?.status).toBe("queued");
 		});
 
 		it("takes a cut-off answer for no answer", async () => {

@@ -203,7 +203,8 @@ export const mayHaveGone = (error: unknown): error is NoAnswerError | TransportE
 const RESEND_KNOWS_MS = 23 * 3_600_000;
 
 /** What's kept as an email's error while it waits to be asked for again, and read on that try. */
-const UNANSWERED = /^(Resend|Postmark) gave no answer, first asked (\S+Z) \(settings of (\S*)\): /;
+const UNANSWERED =
+	/^(Resend|Postmark) gave no answer, first asked (\S+Z)(?: \(settings of (\S*)\))?: /;
 
 /**
  * What to keep as an email's error after `error`. That a provider may have it outlives whatever
@@ -231,6 +232,8 @@ export function assertSameAccount(kept: string | null, t: ActiveTransport | null
 }
 
 const TIMEOUT_MS = 30_000;
+/** For asking Postmark first: with the send after it, still within the Dispatcher's CLAIM_MARGIN_MS. */
+const LOOKUP_TIMEOUT_MS = 10_000;
 /** Resend's default is 10 requests a second per team; the rest of the team's use keeps two. */
 const RESEND_PER_SECOND = 8;
 /** What Postmark keeps of an email's metadata: 10 fields, names of 20 characters, values of 80. */
@@ -309,12 +312,14 @@ async function noteAccount(t: ActiveTransport, message: string | null) {
 }
 
 /** Calls a provider's API: its answer, or a TransportError when none came. */
-async function ask(provider: External, url: string, init: RequestInit) {
+async function ask(provider: External, url: string, init: RequestInit, timeoutMs = TIMEOUT_MS) {
 	let res: Response;
 	let text: string;
 	try {
-		res = await fetch(url, { ...init, signal: AbortSignal.timeout(TIMEOUT_MS) });
+		res = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
 		text = await res.text();
+		// An answer cut short says nothing: it isn't "no such email".
+		if (res.ok) JSON.parse(text);
 	} catch (error) {
 		const why = error instanceof Error ? error.message : String(error);
 		throw new TransportError(
@@ -456,6 +461,7 @@ async function viaPostmark(apiKey: string, p: ExternalSendPayload): Promise<stri
 			"postmark",
 			`https://api.postmarkapp.com/messages/outbound?count=1&offset=0&metadata_mailroom_id=${encodeURIComponent(p.id)}`,
 			{ headers: auth },
+			LOOKUP_TIMEOUT_MS,
 		);
 		if (!found.ok) {
 			const error = fail(found);
@@ -467,8 +473,16 @@ async function viaPostmark(apiKey: string, p: ExternalSendPayload): Promise<stri
 				error.retryAfterMs,
 			);
 		}
-		const first = (found.body.Messages as { MessageID?: string }[] | undefined)?.[0];
-		if (first?.MessageID) return `postmark:${first.MessageID}`;
+		const known = found.body.Messages as { MessageID?: string }[] | undefined;
+		if (known?.[0]?.MessageID) return `postmark:${known[0].MessageID}`;
+		// Only an empty list says it never had it.
+		if (!Array.isArray(known) || known.length)
+			throw new TransportError(
+				"postmark",
+				null,
+				"later",
+				"Postmark didn't say whether it already has this email: it may have gone",
+			);
 	}
 	const headers = headersOf(p);
 	const metadata = metadataOf(p);

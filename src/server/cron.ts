@@ -125,9 +125,9 @@ export const dueQuery = (now: number) =>
  * if it comes, still moves it on.
  */
 async function settleInterrupted(now: number) {
-	const failed = await retrying(() => settleQuery(now).returning({ id: schema.emails.id }));
-	const { replyNeverWent } = await import("./send");
-	for (const { id } of failed) await replyNeverWent(id, now);
+	const failed = await retrying(() => settleQuery(now).returning());
+	const { tellFailed } = await import("./send");
+	for (const row of failed) await tellFailed(row, row.error ?? "", now);
 }
 
 export function settleQuery(now: number) {
@@ -146,6 +146,8 @@ export function settleQuery(now: number) {
 				isNull(e.send_at),
 				sql`+${e.message_id} IS NULL`,
 				lt(e.created_at, iso(now - 10 * 60_000)),
+				// One with no answer waits from its last try: it may have been written days before.
+				or(isNull(e.locked_until), lt(e.locked_until, iso(now))),
 			),
 		);
 }

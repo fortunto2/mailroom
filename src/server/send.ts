@@ -611,7 +611,7 @@ export async function dropLeft(
 }
 
 /** If it was a conversation's reply, the conversation isn't answered by it. */
-export const replyNeverWent = (emailId: string, now: number) =>
+const replyNeverWent = (emailId: string, now: number) =>
 	import("./conversations")
 		.then((m) => m.replyFailed(emailId, now))
 		.catch((error) => console.error("send: reply failure not recorded", error));
@@ -629,6 +629,16 @@ async function countAndTell(
 		console.error("send: not counted", row.id, error);
 	}
 	await tell(row.organization_id, `email.${how}`, row.id, data, now);
+}
+
+/** An email recorded as failed: its conversation, the day's counters and the webhooks hear of it. */
+export async function tellFailed(
+	row: Pick<EmailRow, "id" | "organization_id" | "from">,
+	reason: string,
+	now: number,
+) {
+	await replyNeverWent(row.id, now);
+	await countAndTell(row, "failed", { failed: { reason } }, now);
 }
 
 /** An event to the webhooks after the email's row is saved: it can't undo or fail the send. */
@@ -981,16 +991,23 @@ async function keepForRetry(p: Prepared, error: unknown): Promise<unknown> {
 	return error;
 }
 
+/** How long SES's event has to say what became of an email it gave no answer about. */
+export const EVENT_WAIT_MS = 10 * 60_000;
+
 /**
- * An email that may have gone: nobody claims it again. It's left as an interrupted send, which
- * cron.ts fails unless SES's event says it went.
+ * An email that may have gone: nobody claims it again (it has no `send_at`). It's left as an
+ * interrupted send, which cron.ts fails unless SES's event says it went before `locked_until`.
  */
 export async function markUnknown(emailId: string, why: string | null = null) {
 	const e = schema.emails;
 	await retrying(() =>
 		db
 			.update(e)
-			.set({ error: why?.slice(0, 500) ?? null, send_at: null, locked_until: null })
+			.set({
+				error: why?.slice(0, 500) ?? null,
+				send_at: null,
+				locked_until: iso(Date.now() + EVENT_WAIT_MS),
+			})
 			.where(and(eq(e.id, emailId), eq(e.status, "sending"))),
 	);
 }
@@ -1082,13 +1099,7 @@ export async function markRefused(
 			.returning({ from: e.from }),
 	);
 	if (!failed) return "failed";
-	await replyNeverWent(row.id, now);
-	await countAndTell(
-		{ ...row, from: failed.from },
-		"failed",
-		{ failed: { reason: message } },
-		now,
-	);
+	await tellFailed({ ...row, from: failed.from }, message, now);
 	return "failed";
 }
 

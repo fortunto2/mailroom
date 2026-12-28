@@ -1,7 +1,7 @@
 import { DurableObject, env } from "cloudflare:workers";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { bareAddress } from "./aws/mime";
-import { NoAnswerError, SesError } from "./aws/ses";
+import { SesError } from "./aws/ses";
 import { broadcastContent, broadcastReaders, type Reader } from "./broadcasts";
 import { db, schema } from "./db";
 import { isTransient, retrying } from "./db/retry";
@@ -22,7 +22,7 @@ import {
 	storedContents,
 } from "./send";
 import { dayOf, iso } from "./time";
-import { type ActiveTransport, externalTransport } from "./transports";
+import { type ActiveTransport, externalTransport, mayHaveGone } from "./transports";
 import { checkDomainWarmup, countDomainToday, type WarmupDailyCounts } from "./warmup";
 
 /**
@@ -148,7 +148,7 @@ class NotNow extends Error {}
 
 /**
  * In the object's own storage: emails that went and D1 hasn't recorded yet, with SES's id, and those
- * SES is being asked to send, with "". One left like that (no answer came, or this object died) may
+ * a provider is being asked to send, with "". One left like that (no answer came, or this object died) may
  * have gone, so it's never sent again.
  */
 const UNRECORDED = "unrecorded:";
@@ -162,7 +162,7 @@ const MAIN = "dispatcher";
 export class Dispatcher extends DurableObject {
 	private me: Helper | null = null;
 	private running = 0;
-	/** Emails SES is being asked to send now: their notes say nothing yet. */
+	/** Emails a provider is being asked to send now: their notes say nothing yet. */
 	private asking = new Set<string>();
 	/** Emails that went, kept in storage, on their way to D1. */
 	private sent: { id: string; messageId: string; at: number; content: StoredContent }[] = [];
@@ -574,14 +574,14 @@ export class Dispatcher extends DurableObject {
 			content = stored ?? (await broadcastContent(row, reader));
 			if (!content) throw new Error("The email's content is gone (past its retention)");
 			const gate: Gate = async (brandId, other, throttled) => {
+				// SES just said no: nothing is in doubt while it waits for another turn.
+				if (this.asking.delete(row.id)) await this.unnote(row.id);
 				const pace = other ?? (await paceFor(brandId));
 				await this.turn(pace, throttled);
 				if (Date.now() > until - CLAIM_MARGIN_MS)
 					throw new NotNow("Its claim is about to run out");
 				if (this.outOfQuota(pace.key))
 					throw new NotNow("The account's quota for the day is spent");
-				// Resend and Postmark can be asked whether they have it; SES can't.
-				if (transport || this.asking.has(row.id)) return;
 				this.asking.add(row.id);
 				await this.ctx.storage.put(UNRECORDED + row.id, "").catch((error) => {
 					throw new NotNow(`It couldn't be noted: ${error}`);
@@ -589,10 +589,12 @@ export class Dispatcher extends DurableObject {
 			};
 			messageId = await deliver(ctx, row, content, { gate, transport });
 		} catch (error) {
-			const noted = this.asking.has(row.id);
-			// SES said no: it didn't go, so the note goes first (left behind, it'd be given up).
-			if (noted && !(error instanceof NoAnswerError)) await this.unnote(row.id);
-			await this.refused(row, transport, error);
+			// They said no: it didn't go, so the note goes first (left behind, it'd be given up).
+			// In doubt, it stays until the doubt is on the email's own record.
+			const doubt = mayHaveGone(error);
+			if (!doubt && this.asking.has(row.id)) await this.unnote(row.id);
+			const recorded = await this.refused(row, transport, error);
+			if (doubt && recorded) await this.unnote(row.id);
 			this.asking.delete(row.id);
 			return;
 		}
@@ -625,13 +627,14 @@ export class Dispatcher extends DurableObject {
 		await mine;
 	}
 
+	/** Whether D1 has it recorded. */
 	private async refused(row: EmailRow, transport: ActiveTransport | null, error: unknown) {
 		if (error instanceof NotNow) {
 			console.warn("dispatcher: back in the queue", row.id, error.message);
 			await release(row).catch((e) =>
 				console.error("dispatcher: not released, its claim runs out", row.id, e),
 			);
-			return;
+			return true;
 		}
 		if (error instanceof SesError && error.quota && !transport) {
 			try {
@@ -651,14 +654,15 @@ export class Dispatcher extends DurableObject {
 		// Refused, and D1 won't take that either: its claim runs out and it's tried again.
 		const outcome = await markRefused(row, error, Date.now()).catch((e) => {
 			console.error("dispatcher: refusal not recorded", row.id, e);
-			return "retry" as const;
+			return null;
 		});
-		if (outcome === "unknown") await this.unnote(row.id);
+		if (!outcome) return false;
 		if (outcome === "retry")
 			console.warn("dispatcher: transient send failure, retrying", row.id, error);
 		else if (outcome === "unknown")
 			console.error("dispatcher: no answer, it may have gone", row.id, error);
 		else console.error("dispatcher: send failed", row.id, error);
+		return true;
 	}
 
 	/** SES took it: kept here first, then to D1 with others. Never back to the queue. */
@@ -729,7 +733,8 @@ export class Dispatcher extends DurableObject {
 		for (const [key, messageId] of waiting) {
 			const id = key.slice(key.indexOf(":") + 1);
 			if (!messageId) {
-				if (this.asking.has(id)) continue;
+				// Being asked now, or answered since the list was read.
+				if (this.asking.has(id) || (await this.ctx.storage.get(key)) !== "") continue;
 				await markUnknown(id);
 				await this.ctx.storage.delete(key);
 				continue;
