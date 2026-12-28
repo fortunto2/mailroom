@@ -1,7 +1,9 @@
 import { and, asc, count, eq, inArray, like, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { bareAddress } from "./aws/mime";
+import { companyIdFor } from "./companies";
 import { batch, db, schema } from "./db";
+import { retrying } from "./db/retry";
 import { ApiError, notFound, validation } from "./errors";
 import { iso } from "./time";
 
@@ -95,6 +97,10 @@ export const propertyInput = z.object({
 	fallback_value: z.union([z.string().max(2000), z.number()]).nullish(),
 });
 
+export const propertyUpdate = z.object({
+	fallback_value: z.union([z.string().max(2000), z.number()]).nullish(),
+});
+
 export const propertyView = (p: typeof pr.$inferSelect) => ({
 	object: "contact_property",
 	id: p.id,
@@ -145,9 +151,7 @@ async function propertyOf(brand: string, ref: string) {
 
 export async function updateProperty(brand: string, ref: string, raw: unknown) {
 	const p = await propertyOf(brand, ref);
-	const v = z
-		.object({ fallback_value: z.union([z.string().max(2000), z.number()]).nullish() })
-		.parse(raw);
+	const v = propertyUpdate.parse(raw);
 	const [row] = await db
 		.update(pr)
 		.set({ fallback_value: v.fallback_value == null ? null : String(v.fallback_value) })
@@ -230,7 +234,13 @@ export const contactView = (c: Contact) => ({
 
 /** A brand's contact by id or address. */
 export async function getContact(brand: string, ref: string): Promise<Contact> {
-	const r = decodeURIComponent(ref).trim();
+	let decoded: string;
+	try {
+		decoded = decodeURIComponent(ref);
+	} catch {
+		throw notFound("Contact");
+	}
+	const r = decoded.trim();
 	const row = await db
 		.select()
 		.from(ct)
@@ -269,6 +279,7 @@ export async function upsertContact(brand: string, raw: unknown, now = Date.now(
 				...(v.unsubscribed !== undefined ? { unsubscribed: v.unsubscribed } : {}),
 				...unsubscribedAt(v.unsubscribed, now, existing),
 				...paceFields(v),
+				...(existing.company_id ? {} : { company_id: companyIdFor(brand, v.email) }),
 				properties: merge(existing.properties, properties),
 				updated_at: iso(now),
 			})
@@ -289,6 +300,7 @@ export async function upsertContact(brand: string, raw: unknown, now = Date.now(
 				source: v.source || "api",
 				source_detail: v.source_detail || null,
 				...paceFields(v),
+				company_id: companyIdFor(brand, v.email),
 				properties: merge(null, properties),
 				created_at: iso(now),
 				updated_at: iso(now),
@@ -343,6 +355,8 @@ export async function updateContact(brand: string, ref: string, raw: unknown, no
 		.update(ct)
 		.set({
 			...(v.email ? { email: v.email } : {}),
+			// Whoever has the new address wasn't let into the company's tickets (companies.ts).
+			...(v.email && v.email !== c.email ? { portal_company_id: null } : {}),
 			...(first !== undefined ? { first_name: first || null } : {}),
 			...(last !== undefined ? { last_name: last || null } : {}),
 			...(v.unsubscribed !== undefined ? { unsubscribed: v.unsubscribed } : {}),
@@ -372,7 +386,9 @@ export async function listContacts(
 	o: {
 		segment?: string | null;
 		search?: string | null;
+		/** The cursor to go on from, and `before` to go back (without `after`). */
 		after?: string | null;
+		before?: string | null;
 		limit?: number;
 		unsubscribed?: boolean | null;
 	} = {},
@@ -398,14 +414,27 @@ export async function listContacts(
 	}
 	if (o.unsubscribed !== undefined && o.unsubscribed !== null)
 		where.push(eq(ct.unsubscribed, o.unsubscribed));
-	// Newest first; the cursor is the last row's created_at and id.
-	if (o.after) {
-		const [at, id] = o.after.split("|");
+	// Newest first; the cursor is the last row's created_at and id, or its id alone (Resend's).
+	const back = !o.after && !!o.before;
+	const given = o.after ?? o.before;
+	if (given) {
+		const cursor = given.includes("|")
+			? given
+			: await db
+					.select({ at: ct.created_at })
+					.from(ct)
+					.where(and(eq(ct.organization_id, brand), eq(ct.id, given)))
+					.get()
+					.then((r) => (r ? `${r.at}|${given}` : ""));
+		const [at, id] = cursor.split("|");
 		if (at && id)
 			where.push(
 				or(
-					sql`${ct.created_at} < ${at}`,
-					and(eq(ct.created_at, at), sql`${ct.id} < ${id}`),
+					back ? sql`${ct.created_at} > ${at}` : sql`${ct.created_at} < ${at}`,
+					and(
+						eq(ct.created_at, at),
+						back ? sql`${ct.id} > ${id}` : sql`${ct.id} < ${id}`,
+					),
 				) as ReturnType<typeof eq>,
 			);
 	}
@@ -413,14 +442,18 @@ export async function listContacts(
 		.select()
 		.from(ct)
 		.where(and(...where))
-		.orderBy(sql`${ct.created_at} DESC, ${ct.id} DESC`)
+		.orderBy(
+			back
+				? sql`${ct.created_at} ASC, ${ct.id} ASC`
+				: sql`${ct.created_at} DESC, ${ct.id} DESC`,
+		)
 		.limit(limit + 1);
-	const data = rows.slice(0, limit);
+	const data = back ? rows.slice(0, limit).reverse() : rows.slice(0, limit);
 	const last = data.at(-1);
 	return {
 		data,
 		has_more: rows.length > limit,
-		next: rows.length > limit && last ? `${last.created_at}|${last.id}` : null,
+		next: (back || rows.length > limit) && last ? `${last.created_at}|${last.id}` : null,
 	};
 }
 
@@ -478,7 +511,21 @@ export async function importContacts(
 				if (Number.isFinite(n)) properties[k] = n;
 			} else properties[k] = String(v);
 		}
-		clean.set(address, { ...r.data, email: address, properties });
+		const prev = clean.get(address);
+		if (prev) {
+			clean.set(address, {
+				email: address,
+				first_name: r.data.first_name?.trim() || prev.first_name,
+				last_name: r.data.last_name?.trim() || prev.last_name,
+				unsubscribed:
+					prev.unsubscribed === true || r.data.unsubscribed === true
+						? true
+						: (r.data.unsubscribed ?? prev.unsubscribed),
+				properties: { ...(prev.properties ?? {}), ...properties },
+			});
+		} else {
+			clean.set(address, { ...r.data, email: address, properties });
+		}
 	}
 	const list = [...clean.values()];
 	let added = 0;
@@ -496,6 +543,7 @@ export async function importContacts(
 					unsubscribed: r.unsubscribed ?? false,
 					unsubscribed_at: r.unsubscribed ? now : null,
 					source: "import",
+					company_id: companyIdFor(brand, r.email),
 					properties: Object.keys(r.properties ?? {}).length
 						? (r.properties as never)
 						: null,
@@ -507,45 +555,54 @@ export async function importContacts(
 					set: {
 						first_name: sql`COALESCE(excluded.first_name, ${ct.first_name})`,
 						last_name: sql`COALESCE(excluded.last_name, ${ct.last_name})`,
+						// Strictest wins: honor an import marking unsubscribed=true, and never re-subscribe someone already opted out.
+						unsubscribed: sql`CASE WHEN excluded.unsubscribed = 1 THEN 1 ELSE ${ct.unsubscribed} END`,
+						unsubscribed_at: sql`CASE WHEN excluded.unsubscribed = 1 AND ${ct.unsubscribed} = 0 THEN ${now} ELSE ${ct.unsubscribed_at} END`,
+						company_id: sql`COALESCE(${ct.company_id}, excluded.company_id)`,
 						properties: sql`CASE WHEN excluded.properties IS NULL THEN ${ct.properties} ELSE json_patch(COALESCE(${ct.properties}, '{}'), excluded.properties) END`,
 						updated_at: now,
 					},
 				})
 				.returning({ id: ct.id, created_at: ct.created_at }),
 		);
-		const results = (await batch(statements)) as D1Result<{ id: string; created_at: string }>[];
+		const results = (await retrying(() => batch(statements))) as D1Result<{
+			id: string;
+			created_at: string;
+		}>[];
 		const made = results.flatMap((r) => r.results ?? []);
 		added += made.filter((m) => m.created_at === now).length;
 		if (o.segment && made.length)
-			await batch(
-				made.map((m) =>
-					db
-						.insert(cs)
-						.values({
-							contact_id: m.id,
-							segment_id: o.segment as string,
-							created_at: now,
-						})
-						.onConflictDoNothing(),
+			await retrying(() =>
+				batch(
+					made.map((m) =>
+						db
+							.insert(cs)
+							.values({
+								contact_id: m.id,
+								segment_id: o.segment as string,
+								created_at: now,
+							})
+							.onConflictDoNothing(),
+					),
 				),
 			);
-		// New contacts imported as unsubscribed are out of every broadcast email too, the same
-		// as one who used the link (existing contacts keep what they chose).
-		const out = chunk.filter(
-			(r, k) => r.unsubscribed && results[k]?.results?.[0]?.created_at === now,
-		);
+		// Imported contacts marked unsubscribed are out of every broadcast email too, the same
+		// as one who used the link (existing opted-out contacts stay opted out).
+		const out = chunk.filter((r) => r.unsubscribed === true);
 		if (out.length)
-			await batch(
-				out.map((r) =>
-					db
-						.insert(u)
-						.values({
-							organization_id: brand,
-							group: ALL_BROADCASTS_GROUP,
-							address: r.email,
-							created_at: now,
-						})
-						.onConflictDoNothing(),
+			await retrying(() =>
+				batch(
+					out.map((r) =>
+						db
+							.insert(u)
+							.values({
+								organization_id: brand,
+								group: ALL_BROADCASTS_GROUP,
+								address: r.email,
+								created_at: now,
+							})
+							.onConflictDoNothing(),
+					),
 				),
 			);
 	}
@@ -581,7 +638,7 @@ export const segmentView = (
 	...(contacts !== undefined ? { contacts } : {}),
 });
 
-const segmentInput = z.object({
+export const segmentInput = z.object({
 	name: z.string().trim().min(1).max(120),
 	/** Rules make it a live segment; null makes it a list again (its members stay). */
 	rules: z.unknown().optional(),
@@ -742,6 +799,39 @@ export async function topicOf(brand: string, id: string) {
 		.get();
 	if (!row) throw notFound("Topic");
 	return row;
+}
+
+/**
+ * Of these addresses, the ones a topic's emails skip because nobody opted them in: everyone
+ * without an "opt_in" of their own, when the topic's default is "opt_out" (as Resend). People
+ * who opted out are in its unsubscribe group already.
+ */
+export async function notOptedIn(brand: string, group: string, addresses: string[]) {
+	const topic = await db
+		.select({ id: tp.id, default_subscription: tp.default_subscription })
+		.from(tp)
+		.where(and(eq(tp.organization_id, brand), eq(tp.id, group.slice("topic:".length))))
+		.get();
+	const out = new Set<string>();
+	if (topic?.default_subscription !== "opt_out") return out;
+	for (const a of addresses) out.add(a);
+	// D1 takes up to 100 parameters a statement.
+	for (let i = 0; i < addresses.length; i += 90) {
+		const rows = await db
+			.select({ email: ct.email })
+			.from(ct)
+			.innerJoin(ctp, eq(ctp.contact_id, ct.id))
+			.where(
+				and(
+					eq(ct.organization_id, brand),
+					eq(ctp.topic_id, topic.id),
+					eq(ctp.subscription, "opt_in"),
+					inArray(ct.email, addresses.slice(i, i + 90)),
+				),
+			);
+		for (const r of rows) out.delete(r.email);
+	}
+	return out;
 }
 
 export async function createTopic(brand: string, raw: unknown) {
@@ -914,28 +1004,13 @@ export async function unsubscribeSync(brand: string, group: string, address: str
 	}
 }
 
-/** contactValues for the brand's contact at this address, or null when it isn't one (test sends). */
-export async function contactValuesAt(brand: string, address: string) {
-	const email = bareAddress(address).trim().toLowerCase();
-	if (!email) return null;
-	const c = await db
-		.select()
-		.from(ct)
-		.where(and(eq(ct.organization_id, brand), eq(ct.email, email)))
-		.get();
-	return c ? contactValues(brand, c) : null;
-}
-
-/**
- * The values a contact fills in a template: FIRST_NAME, LAST_NAME, EMAIL and contact.<key>. For
- * many contacts, pass the brand's properties: reading them is a query each time.
- */
+/** The values a contact fills in a template: FIRST_NAME, LAST_NAME, EMAIL and contact.<key>. */
 export async function contactValues(
 	brand: string,
 	c: Contact,
-	declared?: Awaited<ReturnType<typeof listProperties>>,
+	known?: Awaited<ReturnType<typeof listProperties>>,
 ) {
-	const props = declared ?? (await listProperties(brand));
+	const props = known ?? (await listProperties(brand));
 	const values: Record<string, string | number> = {
 		FIRST_NAME: c.first_name ?? "",
 		LAST_NAME: c.last_name ?? "",

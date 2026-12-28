@@ -394,14 +394,17 @@ export const maskDigits = (s: string) => s.replace(/\d{4,}/g, (m) => "•".repea
 export const maskHeaders = <T extends Record<string, unknown> | null | undefined>(h: T): T =>
 	(h
 		? Object.fromEntries(
-				Object.entries(h).map(([k, v]) => [k, typeof v === "string" ? maskDigits(v) : v]),
+				Object.entries(h).map(([k, v]) => [
+					k,
+					typeof v === "string"
+						? maskDigits(v)
+						: Array.isArray(v)
+							? v.map((x) => (typeof x === "string" ? maskDigits(x) : x))
+							: v,
+				]),
 			)
 		: h) as T;
 
-/** A search term for someone who sees digits dotted: runs of 4+ digits can't be searched for
- * (hit or miss would tell the hidden digits one by one). */
-export const maskedSearch = (q: string) =>
-	q
-		.replace(/\d{4,}/g, "")
-		.replace(/\s+/g, " ")
-		.trim();
+/** What may be looked for at the start of a subject, for someone who sees digits dotted: only up to
+ * its first digit. Even one would tell: "Your code 4" finding it says how the code starts. */
+export const maskedStart = (q: string) => q.replace(/\d[\s\S]*$/, "").trimEnd();

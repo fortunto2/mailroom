@@ -1,5 +1,6 @@
 import { inArray } from "drizzle-orm";
 import { z } from "zod";
+import { maskDigits } from "../../lib/permissions";
 import { broadcastView } from "../broadcasts";
 import {
 	broadcastStats,
@@ -37,7 +38,7 @@ import {
 	updateProperty,
 	updateTopic,
 } from "../contacts";
-import { db, schema } from "../db";
+import { chunk, db, schema } from "../db";
 import { cleanUpCold, coldContacts, engagementOverview } from "../engagement";
 import { ApiError, validation } from "../errors";
 import { growth } from "../growth";
@@ -67,6 +68,8 @@ import {
 } from "../signup-forms";
 import { brandWidget } from "../turnstile";
 import {
+	assertHttpUrl,
+	assertSafePublicUrl,
 	brand,
 	brandOf,
 	brandsOf,
@@ -81,24 +84,28 @@ import {
 /** Contacts beyond the basics, sign-up forms, growth, newsletters and campaigns. */
 
 const brandName = async (ids: string[]) => {
-	const rows = await db
-		.select({ id: schema.organization.id, name: schema.organization.name })
-		.from(schema.organization)
-		.where(inArray(schema.organization.id, ids));
-	return new Map(rows.map((r) => [r.id, r.name]));
+	const out = new Map<string, string>();
+	for (const part of chunk(ids)) {
+		const rows = await db
+			.select({ id: schema.organization.id, name: schema.organization.name })
+			.from(schema.organization)
+			.where(inArray(schema.organization.id, part));
+		for (const r of rows) out.set(r.id, r.name);
+	}
+	return out;
 };
 
 /** Sign-up forms with how to put them on a site. */
 async function formsWithEmbed(ids: string[], only?: string) {
 	const forms = (await listForms(ids)).filter((f) => !only || f.id === only);
-	const widgets = new Map(
-		(
-			await db
-				.select()
-				.from(schema.turnstileWidgets)
-				.where(inArray(schema.turnstileWidgets.organization_id, ids))
-		).map((w) => [w.organization_id, w]),
-	);
+	const widgets = new Map<string, typeof schema.turnstileWidgets.$inferSelect>();
+	for (const part of chunk(ids)) {
+		const rows = await db
+			.select()
+			.from(schema.turnstileWidgets)
+			.where(inArray(schema.turnstileWidgets.organization_id, part));
+		for (const w of rows) widgets.set(w.organization_id, w);
+	}
 	return Promise.all(
 		forms.map(async (f) => {
 			const w = widgets.get(f.organization_id);
@@ -134,10 +141,19 @@ export const AUDIENCE_TOOLS: Tool[] = [
 			const b = await brandOf(org.id, a.brand);
 			const c = await getContact(b, a.contact as string);
 			const { contactTimeline } = await import("../timeline");
-			return contactTimeline(b, c, {
+			const page = await contactTimeline(b, c, {
 				before: a.before as string | undefined,
 				limit: a.limit as number | undefined,
 			});
+			if (!org.masked) return page;
+			return {
+				...page,
+				data: page.data.map((x) => {
+					if ("subject" in x) return { ...x, subject: maskDigits(x.subject) };
+					if (x.kind === "referred") return { ...x, email: maskDigits(x.email) };
+					return x;
+				}),
+			};
 		},
 	},
 	{
@@ -235,7 +251,12 @@ export const AUDIENCE_TOOLS: Tool[] = [
 			const org = orgAt(ctx, a.organization);
 			const b = await brandOf(org.id, a.brand);
 			const { previewRules } = await import("../live-segments");
-			return previewRules(b, a.rules);
+			const p = await previewRules(b, a.rules);
+			if (!org.masked) return p;
+			return {
+				...p,
+				sample: p.sample.map((c) => ({ ...c, email: maskDigits(c.email) })),
+			};
 		},
 	},
 	{
@@ -465,7 +486,7 @@ export const AUDIENCE_TOOLS: Tool[] = [
 		name: "get_engagement",
 		title: "Contact engagement",
 		description:
-			"How engaged a brand's contacts are (highly engaged, engaged, cold, by opens and clicks; new: fewer than 5 marketing emails in 90 days, too few to score), and its cold contacts: subscribed ones that got at least min_emails marketing emails in `days` and opened and clicked none (the first 50, and how many). clean_up_contacts acts on them.",
+			"How engaged a brand's contacts are (highly engaged, engaged, cold, by the opens and clicks people made; new: fewer than 5 marketing emails in 90 days, or mostly opened by their mail app on its own, too little to score), and its cold contacts: subscribed ones that got at least min_emails marketing emails in `days` and opened and clicked none (the first 50, and how many). clean_up_contacts acts on them.",
 		input: {
 			organization,
 			brand: oneBrand,
@@ -591,6 +612,12 @@ export const AUDIENCE_TOOLS: Tool[] = [
 		},
 		run: async (a, ctx) => {
 			const org = orgAt(ctx, a.organization, "forms:edit");
+			if (typeof a.redirect_url === "string" && a.redirect_url.trim()) {
+				assertHttpUrl(a.redirect_url, "redirect_url");
+			}
+			if (typeof a.website === "string" && a.website.trim()) {
+				assertHttpUrl(a.website, "website");
+			}
 			const fields = defined(a, ["organization", "brand", "form"]);
 			let row: Awaited<ReturnType<typeof getForm>>;
 			if (a.form) {
@@ -657,7 +684,7 @@ export const AUDIENCE_TOOLS: Tool[] = [
 		name: "get_newsletter",
 		title: "Get a newsletter",
 		description:
-			"One newsletter with its settings and look, its issues (broadcasts, with their public URLs and stats: sent, delivered, opened, clicked, bounced, unsubscribed), the referral leaderboard and totals.",
+			"One newsletter with its settings and look, its issues (broadcasts, with their public URLs and stats: sent, delivered, opened, clicked, bounced, unsubscribed; human_opened and human_clicked leave out automatic ones), the referral leaderboard and totals.",
 		input: { organization, newsletter: z.string() },
 		readOnly: true,
 		run: async (a, ctx) => {
@@ -723,6 +750,9 @@ export const AUDIENCE_TOOLS: Tool[] = [
 		},
 		run: async (a, ctx) => {
 			const org = orgAt(ctx, a.organization, "newsletters:edit");
+			if (typeof a.rss_url === "string" && a.rss_url.trim()) {
+				assertSafePublicUrl(a.rss_url, "rss_url");
+			}
 			const fields = defined(a, ["organization", "brand", "newsletter"]);
 			let row: Awaited<ReturnType<typeof getNewsletter>>;
 			if (a.newsletter) {

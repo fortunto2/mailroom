@@ -13,7 +13,7 @@ and keeps its own diff as small as it can, so that merging upstream stays confli
 - Anything bigger lives in its own service next to Mailroom and talks to it through the public API
   (the forms service is one).
 
-## What the fork carries (2026-12-21)
+## What the fork carries (2026-12-29)
 
 | Change | Files | Status |
 |---|---|---|
@@ -21,6 +21,17 @@ and keeps its own diff as small as it can, so that merging upstream stays confli
 | Volume alerts: brand admins are warned when daily mail or sign-ups spike (hourly, minute 7) | `src/server/volume-alerts.ts`, `src/server/cron.ts` (one line) | fork-only (`Fork:`) |
 | Sign-up confirmations in Russian, opt-in per form (`confirmation_language`) | `src/lib/signup-form-render.ts`, `src/server/signup-forms.ts` | fork-only (`Fork:`); an upstream candidate (a language per form) |
 | Live segments refresh every 3 hours, not 15 minutes: each refresh reads every contact of the brand (D1 rows) | `src/server/live-segments.ts`, `test/live-segments.test.ts` | fork-only (`Fork:`) |
+| No email goes out twice through SES: each is noted in the Dispatcher's storage before SES is asked, and one with no answer (a timeout, an object that died) is left `sending` until SES's event settles it or the cron fails it. Resend and Postmark are asked again only through the account asked first | `src/server/dispatcher.ts`, `src/server/aws/ses.ts`, `src/server/transports.ts`, `src/server/send.ts`, `src/server/cron.ts`, `test/sending-failures.test.ts` | no PR: upstream retries on purpose, and its event usually comes first |
+| An approval also covers who sees a conditional block | `src/server/reviews.ts` | upstream candidate |
+| What went and could not be recorded is noted in the Dispatcher; a retried immediate send keeps its attachments; an unreadable body holds up nobody else | `src/server/send.ts`, `src/server/dispatcher.ts` | upstream candidate |
+| A replayed idempotent request says what failed, and a day-old batch frees all its keys; the API answers with `status` | `src/server/send.ts`, `src/server/errors.ts`, `src/server/api.ts` | upstream candidate |
+| Broadcasts: sent only as approved, a failed segment refresh waits, an A/B test counts from its last email out and never picks a version that did not go, statements stay under D1's size | `src/server/broadcasts.ts`, `src/server/reviews.ts` | upstream candidate |
+| API keys are read from D1 on every request, so a deleted key stops at once | `src/server/api-keys.ts` | upstream candidate |
+| Sign-in mail stays out of organizations' lists and logs; each test address gets its own email | `src/server/system-email.ts`, `src/server/events.ts`, `src/server/test-sends.ts` | upstream candidate |
+| Codes stay masked in live inbox events, SLA alerts and mentions | `src/server/chat-room.ts`, `src/server/inbox-live.ts`, `src/server/inbox-workflow.ts` | upstream candidate |
+| Subjects count when mail is checked for text that steers an AI, and such a conversation is never answered automatically | `src/server/inbox-workflow.ts`, `src/server/inbound.ts`, `src/server/ai-agent.ts` | upstream candidate |
+| A picture meant for some contacts is not the web version's preview | `src/server/newsletters.ts` | upstream candidate |
+| The archive never keeps the attached files themselves | `src/server/archive.ts` | upstream candidate |
 | Local deploy script and its config ignored | `.gitignore` | fork-only (`Fork:`) |
 | This file and the weekly sync check | `FORK.md`, `scripts/fork-sync.sh` | fork-only |
 | The structure sensor: a named place for every file (solo-factory's `entropy.py` and base, same bytes), run by the Stop gate and pre-commit | `scripts/entropy.py`, `scripts/entropy-base.toml`, `scripts/entropy.toml`, `.solo-verify`, `.githooks/pre-commit` | fork-only |

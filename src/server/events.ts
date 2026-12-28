@@ -1,18 +1,20 @@
 import { eq, or, sql } from "drizzle-orm";
+import type { Verdict } from "../lib/human";
 import { providerOf } from "../lib/providers";
 import { bareAddress } from "./aws/mime";
 import { type SnsMessage, trustedSnsUrl, verifySns } from "./aws/sns";
-import { bump } from "./counters";
+import { bump, senderDomain } from "./counters";
 import { batch, db, raw, schema } from "./db";
 import { retrying } from "./db/retry";
 import type { EmailStatus } from "./db/schema";
 import { cfg } from "./env";
+import { classify, humanSet, personTimes, splitCounters, sweeping, sweepStatement } from "./human";
 import { markDelivered } from "./mailbox-checks";
 import { brandsOfOrganization, ownAccountByTopic } from "./org-aws";
 import { getSetting, setSetting } from "./settings";
 import { advanceStatus } from "./status";
 import { dayOf, iso } from "./time";
-import { emitEvent, type WebhookEvent } from "./webhooks";
+import { prepareEvent, type WebhookEvent } from "./webhooks";
 
 /**
  * SES's events, through SNS to /webhooks/ses. Each one moves its email's status (never back),
@@ -46,8 +48,22 @@ export interface SesEvent {
 		complaintFeedbackType?: string;
 	};
 	delivery?: { timestamp?: string; recipients?: string[]; smtpResponse?: string };
-	open?: { timestamp?: string; ipAddress?: string; userAgent?: string };
-	click?: { timestamp?: string; ipAddress?: string; userAgent?: string; link?: string };
+	/** `isBotEvent`: SES's guess ("Likely", "Unlikely"). `prefetch`: Mailroom's own tracking saw it. */
+	open?: {
+		timestamp?: string;
+		ipAddress?: string;
+		userAgent?: string;
+		isBotEvent?: string;
+		prefetch?: boolean;
+	};
+	click?: {
+		timestamp?: string;
+		ipAddress?: string;
+		userAgent?: string;
+		link?: string;
+		isBotEvent?: string;
+		prefetch?: boolean;
+	};
 	deliveryDelay?: {
 		timestamp?: string;
 		delayType?: string;
@@ -138,6 +154,26 @@ export function eventData(e: SesEvent): Record<string, unknown> {
 		};
 	if (e.complaint) return { complaint: { type: e.complaint.complaintFeedbackType ?? null } };
 	return {};
+}
+
+/** Who made an open or a click: a person, a machine, or nobody can tell (src/server/human.ts). */
+async function madeBy(
+	e: SesEvent,
+	at: string,
+	email: { id: string; delivered_at: string | null; sent_at: string | null },
+): Promise<{ kind: "open" | "click"; verdict: Verdict } | null> {
+	const it = e.click ?? e.open;
+	const name = eventKind(e);
+	if (!it || (name !== "Open" && name !== "Click")) return null;
+	const kind = name === "Open" ? "open" : "click";
+	const verdict = classify(
+		{ kind, at, userAgent: it.userAgent, bot: it.isBotEvent, prefetch: it.prefetch },
+		email,
+	);
+	if (kind === "click" && verdict.actor !== "automatic")
+		if (await sweeping(email.id, e.click?.link, at))
+			return { kind, verdict: { actor: "automatic", reason: "link_sweep" } };
+	return { kind, verdict };
 }
 
 const firstRecipient = (e: SesEvent) =>
@@ -309,6 +345,7 @@ export async function applySesEvent(
 	if (o.brands && !o.brands.includes(email.organization_id)) return "ignored";
 	const at = eventTime(e);
 	const data = eventData(e);
+	const made = await madeBy(e, at, email);
 
 	const em = schema.emails;
 	const org = email.organization_id;
@@ -341,8 +378,27 @@ export async function applySesEvent(
 			at,
 			recipient: firstRecipient(e)?.toLowerCase() ?? null,
 			data,
+			actor: made?.verdict.actor,
+			actor_reason: made?.verdict.reason,
 		}),
 	];
+	const to = firstRecipient(e) ?? e.mail?.destination?.[0] ?? (email.to as string[])[0] ?? null;
+	if (made) {
+		// Clicks of the same sweep that came before it are taken back first: what follows reads them.
+		if (made.kind === "click") queries.push(sweepStatement(email.id, at));
+		if (!simulated)
+			queries.push(
+				...splitCounters(made.kind, made.verdict, {
+					emailId: email.id,
+					organizationId: org,
+					day,
+					at,
+					domain: senderDomain(from),
+					provider: providerOf(to),
+				}),
+			);
+		Object.assign(set, humanSet(made.kind, made.verdict, email.id, at));
+	}
 	switch (kind) {
 		case "Send":
 			set.sent_at = sql`COALESCE(${em.sent_at}, ${at})`;
@@ -356,6 +412,8 @@ export async function applySesEvent(
 				}),
 			);
 			set.delivered_at = sql`COALESCE(${em.delivered_at}, ${at})`;
+			// It went, even if whoever sent it never heard so (a provider's lost answer).
+			set.sent_at = sql`COALESCE(${em.sent_at}, ${at})`;
 			// The shared mailbox-check cache is everyone's: only the deployment's own SES account
 			// writes to it (an organization's own account's topic is theirs to send to), and only
 			// for addresses this email went to.
@@ -381,9 +439,17 @@ export async function applySesEvent(
 		case "Bounce": {
 			const hard = e.bounce?.bounceType === "Permanent";
 			if (hard && !validationBlock) set.bounced_at = sql`COALESCE(${em.bounced_at}, ${at})`;
-			set.bounce_type = `${e.bounce?.bounceType ?? ""}${e.bounce?.bounceSubType ? `/${e.bounce.bounceSubType}` : ""}`;
-			set.error =
+			const bounceType = `${e.bounce?.bounceType ?? ""}${e.bounce?.bounceSubType ? `/${e.bounce.bounceSubType}` : ""}`;
+			const bounceError =
 				((data.bounce as { message?: string }).message || null)?.slice(0, 500) ?? null;
+			if (hard && !validationBlock) {
+				set.bounce_type = bounceType;
+				set.error = bounceError;
+			} else {
+				// Out-of-order soft bounce or validation hold never overwrites a hard bounce's diagnostic.
+				set.bounce_type = sql`CASE WHEN ${em.status} = 'bounced' THEN ${em.bounce_type} ELSE ${bounceType} END`;
+				set.error = sql`CASE WHEN ${em.status} = 'bounced' THEN ${em.error} ELSE ${bounceError} END`;
+			}
 			queries.push(
 				...count(
 					org,
@@ -448,16 +514,19 @@ export async function applySesEvent(
 			set.click_count = sql`${em.click_count} + 1`;
 			break;
 		case "Reject":
-		case "RenderingFailure":
-			set.error = String((data.failed as { reason?: string }).reason ?? kind).slice(0, 500);
+		case "RenderingFailure": {
+			const failError = String((data.failed as { reason?: string }).reason ?? kind).slice(
+				0,
+				500,
+			);
+			set.error = sql`CASE WHEN ${em.status} IN ('bounced', 'complained') THEN ${em.error} ELSE ${failError} END`;
 			queries.push(...count(org, day, from, "failed"));
 			break;
+		}
 	}
 	// By mailbox provider (Gmail, Outlook…), from the event's first recipient.
 	const counter = providerCounter(kind, validationBlock, softBounce);
 	if (counter && !simulated) {
-		const to =
-			firstRecipient(e) ?? e.mail?.destination?.[0] ?? (email.to as string[])[0] ?? null;
 		const once =
 			counter === "delivered"
 				? { emailId: email.id, column: "delivered_at" as const }
@@ -468,15 +537,27 @@ export async function applySesEvent(
 	}
 	// The counters go first: the first-open/click checks read the email before it changes.
 	queries.push(db.update(em).set(set).where(eq(em.id, email.id)));
+	// The webhooks' deliveries are saved with the event: sent after, one that failed would be lost,
+	// since SNS's next try finds the event already here.
+	const told = made
+		? { [made.kind]: { ...(data[made.kind] as Record<string, unknown>), ...made.verdict } }
+		: data;
+	const hooks = await prepareEvent(org, type, email.id, told, now, email);
+	queries.push(...hooks.statements);
 	try {
 		await retrying(() => batch(queries));
 	} catch (error) {
 		if (isDuplicateEvent(error)) return "duplicate";
 		throw error;
 	}
-	await emitEvent(org, type, email.id, data, now, email);
-	// Automations that start when a broadcast is opened (the first time) or a link clicked.
-	if (email.broadcast_id && ((kind === "Open" && !email.opened_at) || kind === "Click")) {
+	await hooks.attempt();
+	// Automations that start when a person opens a broadcast (the first time) or clicks a link.
+	if (
+		email.broadcast_id &&
+		made &&
+		made.verdict.actor !== "automatic" &&
+		(kind === "Click" || !personTimes(email).human_opened_at)
+	) {
 		const { onEngaged } = await import("./automations");
 		await onEngaged(
 			email as { organization_id: string; broadcast_id: string; to: string[] },
@@ -498,6 +579,8 @@ export async function handleSns(
 	m: SnsMessage,
 	o: { fetcher?: typeof fetch; now?: number } = {},
 ): Promise<SnsResult> {
+	if (!m || typeof m !== "object" || Array.isArray(m) || typeof m.TopicArn !== "string")
+		return "invalid";
 	const fetcher = o.fetcher ?? fetch;
 	const now = o.now ?? Date.now();
 	const topic = await getSetting("sns_topic_arn");
@@ -524,7 +607,13 @@ export async function handleSns(
 	if (m.Type === "SubscriptionConfirmation") {
 		const url = trustedSnsUrl(m.SubscribeURL);
 		if (!url) return "invalid";
-		const res = await fetcher(url, { signal: AbortSignal.timeout(10_000) });
+		let res: Response;
+		try {
+			res = await fetcher(url, { redirect: "manual", signal: AbortSignal.timeout(10_000) });
+		} catch (error) {
+			console.warn("sns: subscription confirmation failed, asking SNS to retry", error);
+			return "retry";
+		}
 		if (!res.ok) return "retry";
 		if (moving)
 			await retrying(() =>
@@ -544,12 +633,14 @@ export async function handleSns(
 		return "confirmed";
 	}
 	if (m.Type !== "Notification" || moving) return "ignored";
+	if (typeof m.MessageId !== "string" || !m.MessageId) return "invalid";
 	let event: SesEvent & { receipt?: unknown };
 	try {
 		event = JSON.parse(m.Message) as SesEvent;
 	} catch {
 		return "ignored";
 	}
+	if (!event || typeof event !== "object" || Array.isArray(event)) return "ignored";
 	// An organization's own account: sending events about its own brands' emails, nothing else.
 	if (own) {
 		if (event.notificationType === "Received") {

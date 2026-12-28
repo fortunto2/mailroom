@@ -12,6 +12,7 @@ import { replyMarkdownBlocks } from "@/lib/reply-markdown";
 import { bareAddress } from "./aws/mime";
 import { sha256Hex } from "./aws/sigv4";
 import { orgOf } from "./brands";
+import { deliveryView, isExternalChannel } from "./chat-delivery";
 import { pushToRoom } from "./chat-room";
 import {
 	deleteFiles,
@@ -30,6 +31,7 @@ import { baseUrl, cfg } from "./env";
 import { ApiError, isFinal, notFound, validation } from "./errors";
 import { sign } from "./inbound";
 import { checkSendLists, type Inbox, type InboxActor, logInbox, need } from "./inboxes";
+import { forgetMessages, indexMessage } from "./message-index";
 import { appLink } from "./org-handles";
 import { iso } from "./time";
 
@@ -52,7 +54,9 @@ import { iso } from "./time";
  */
 
 export type ChatWidget = typeof schema.chatWidgets.$inferSelect;
-export type ChatLine = typeof schema.chatMessages.$inferSelect;
+type Delivery = "delivery" | "delivery_error" | "delivery_at" | "external_id";
+type Line = typeof schema.chatMessages.$inferSelect;
+export type ChatLine = Omit<Line, Delivery> & Partial<Pick<Line, Delivery>>;
 type Conversation = typeof schema.conversations.$inferSelect;
 
 const cw = schema.chatWidgets;
@@ -832,6 +836,7 @@ export async function startChat(
 			chat_key: newChatKey(),
 			visitor_seen_at: at,
 			visitor_user_id: who?.userId ?? null,
+			visitor_email_verified: !!who?.email,
 			visitor_attributes: who && Object.keys(who.attributes).length ? who.attributes : null,
 		}),
 		db.insert(cv).values({
@@ -928,6 +933,8 @@ async function postVisitorLine(
 		client_id: string | null;
 		via: "widget" | "email";
 		attachments?: ChatAttachment[] | null;
+		/** An automatic email (out of office): no machine answers it. */
+		automatic?: boolean;
 	},
 	o: {
 		now?: number;
@@ -979,6 +986,7 @@ async function postVisitorLine(
 			? [db.update(cv).set({ last_seen_at: at }).where(eq(cv.conversation_id, x.id))]
 			: []),
 	]);
+	await indexMessage("chat", line.id);
 	const keyed = await linkKey(line, now);
 	await pushToRoom(
 		x.id,
@@ -995,10 +1003,6 @@ async function postVisitorLine(
 		contact: x.visitor_name ?? x.visitor_email ?? x.contact,
 		unread: true,
 	});
-	if (await hasAutoAi(x.organization_id)) {
-		const { maybeAutoRespond } = await import("./ai");
-		await maybeAutoRespond(x.organization_id, x.id, now);
-	}
 	const { inboxEvent } = await import("./conversations");
 	const about = {
 		id: x.id,
@@ -1035,6 +1039,11 @@ async function postVisitorLine(
 	);
 	if (o.created) await inboxEvent(about, "inbox.conversation.created", summary, now);
 	await inboxEvent(about, "inbox.message.received", summary, now);
+	// Last, once the rules had their say (hold, assign, resolve), and after the response.
+	if (!m.automatic && (await hasAutoAi(x.organization_id))) {
+		const { autoRespondLater } = await import("./ai-auto");
+		autoRespondLater(x.organization_id, x.id, line.id, now);
+	}
 	return line;
 }
 
@@ -1066,6 +1075,7 @@ export async function identityOf(
 const identitySet = (who: NonNullable<Awaited<ReturnType<typeof identityOf>>>) => ({
 	visitor_user_id: who.userId,
 	visitor_attributes: Object.keys(who.attributes).length ? who.attributes : null,
+	visitor_email_verified: !!who.email,
 	...(who.email ? { visitor_email: who.email } : {}),
 	...(who.name ? { visitor_name: who.name } : {}),
 });
@@ -1182,10 +1192,13 @@ export const visitorOf = (x: Conversation) => ({
 /** The visitor has the chat in front of them (the widget open, the page visible). */
 export async function markVisitorSeen(conversationId: string, now = Date.now()) {
 	const at = iso(now);
-	await db.batch([
-		db.update(c).set({ visitor_seen_at: at }).where(eq(c.id, conversationId)),
-		db.update(cv).set({ last_seen_at: at }).where(eq(cv.conversation_id, conversationId)),
-	]);
+	const { retrying } = await import("./db/retry");
+	await retrying(() =>
+		db.batch([
+			db.update(c).set({ visitor_seen_at: at }).where(eq(c.id, conversationId)),
+			db.update(cv).set({ last_seen_at: at }).where(eq(cv.conversation_id, conversationId)),
+		]),
+	);
 	return at;
 }
 
@@ -1379,6 +1392,16 @@ export async function storeChatFile(
 	} satisfies ChatAttachment;
 }
 
+async function assertChatFileCapacity(conversationId: string) {
+	const files = await db
+		.select({ n: sql<number>`coalesce(sum(json_array_length(${cm.attachments})), 0)` })
+		.from(cm)
+		.where(eq(cm.conversation_id, conversationId))
+		.get();
+	if ((files?.n ?? 0) >= CHAT_LIMITS.filesPerChat)
+		throw tooMany("That's as many files as one chat takes; email us the rest");
+}
+
 /** A visitor's file: a line of its own. */
 export async function visitorSendsFile(
 	chat: VisitorChat,
@@ -1388,6 +1411,10 @@ export async function visitorSendsFile(
 	const now = o.now ?? Date.now();
 	const w = chat.widget;
 	if (!w.files_enabled) throw new ApiError(422, "files_off", "This chat doesn't take files.");
+	if (o.client_id) {
+		const again = await lineByClientId(chat.conversation.id, o.client_id);
+		if (again) return again;
+	}
 	const type = fileType(f.content_type, f.filename);
 	const kinds = fileKindsOf(w);
 	if (!typesFor(kinds).has(type))
@@ -1395,13 +1422,7 @@ export async function visitorSendsFile(
 	if (f.bytes.byteLength > w.file_max_mb * 1024 * 1024)
 		throw new ApiError(413, "too_large", `Files up to ${w.file_max_mb} MB, please.`);
 	await checkVisitorRate(chat.conversation.id, now);
-	const files = await db
-		.select({ n: sql<number>`coalesce(sum(json_array_length(${cm.attachments})), 0)` })
-		.from(cm)
-		.where(eq(cm.conversation_id, chat.conversation.id))
-		.get();
-	if ((files?.n ?? 0) >= CHAT_LIMITS.filesPerChat)
-		throw tooMany("That's as many files as one chat takes; email us the rest");
+	await assertChatFileCapacity(chat.conversation.id);
 	const a = await storeChatFile(chat.conversation, f, w.file_storage ?? null);
 	return postVisitorLine(
 		chat,
@@ -1448,6 +1469,10 @@ export async function visitorSendsLink(chat: VisitorChat, raw: unknown, o: { now
 			client_id: z.string().max(80).nullish(),
 		})
 		.parse(raw ?? {});
+	if (v.client_id) {
+		const again = await lineByClientId(chat.conversation.id, v.client_id);
+		if (again) return again;
+	}
 	let url: URL;
 	try {
 		url = new URL(v.url);
@@ -1459,7 +1484,11 @@ export async function visitorSendsLink(chat: VisitorChat, raw: unknown, o: { now
 		throw validation("url: an https link, please");
 	if (!hosts.some((h) => host === h || host.endsWith(`.${h}`)))
 		throw new ApiError(422, "link_host", "That link isn't on one of this chat's file hosts");
-	const fromPath = decodeURIComponent(url.pathname.split("/").pop() ?? "");
+	const rawLast = url.pathname.split("/").pop() ?? "";
+	let fromPath = rawLast;
+	try {
+		fromPath = decodeURIComponent(rawLast);
+	} catch {}
 	const name = (v.filename || fromPath || "file")
 		.replace(/[\\/\0\r\n"]/g, "_")
 		.trim()
@@ -1473,6 +1502,7 @@ export async function visitorSendsLink(chat: VisitorChat, raw: unknown, o: { now
 	if ((v.size ?? 0) > w.file_max_mb * 1024 * 1024)
 		throw new ApiError(413, "too_large", `Files up to ${w.file_max_mb} MB, please.`);
 	await checkVisitorRate(chat.conversation.id, now);
+	await assertChatFileCapacity(chat.conversation.id);
 	const a: ChatAttachment = {
 		id: crypto.randomUUID(),
 		filename: name || `file.${FILE_TYPES[type]}`,
@@ -1577,11 +1607,13 @@ async function facesFor(lines: Pick<ChatLine, "author" | "author_id">[]) {
 	];
 	const out = new Map<string, string>();
 	if (!ids.length) return out;
-	const rows = await db
-		.select({ id: schema.user.id, image: schema.user.image })
-		.from(schema.user)
-		.where(inArray(schema.user.id, ids));
-	for (const r of rows) if (r.image && /^https:\/\//.test(r.image)) out.set(r.id, r.image);
+	for (const part of chunk(ids)) {
+		const rows = await db
+			.select({ id: schema.user.id, image: schema.user.image })
+			.from(schema.user)
+			.where(inArray(schema.user.id, part));
+		for (const r of rows) if (r.image && /^https:\/\//.test(r.image)) out.set(r.id, r.image);
+	}
 	return out;
 }
 
@@ -1608,7 +1640,7 @@ export const visitorView = (
 });
 
 /** What the team sees (the dashboard, the API): who and how. */
-export const teamView = (line: ChatLine, links: Map<string, string>) => ({
+export const teamView = (line: ChatLine, links: Map<string, string>, now = Date.now()) => ({
 	type: "chat" as const,
 	id: line.id,
 	at: line.created_at,
@@ -1626,19 +1658,21 @@ export const teamView = (line: ChatLine, links: Map<string, string>) => ({
 		line.author !== "visitor" && line.notified_at && line.notified_at !== line.created_at
 			? line.notified_at
 			: null,
+	delivery: deliveryView(line, now),
 });
 
-/** A chat's lines, oldest first (after a line, or the newest `limit`). */
+/** A chat's lines, oldest first (after a line, from one on, or the newest `limit`). */
 export async function chatLines(
 	conversationId: string,
-	o: { after?: string | null; limit?: number } = {},
+	o: { after?: string | null; from?: string | null; limit?: number } = {},
 ) {
-	const limit = Math.min(o.limit ?? 200, 500);
-	if (o.after) {
+	const limit = Math.min(o.limit ?? 200, o.from ? 2000 : 500);
+	const start = o.after ?? o.from;
+	if (start) {
 		const from = await db
 			.select({ at: cm.created_at })
 			.from(cm)
-			.where(and(eq(cm.id, o.after), eq(cm.conversation_id, conversationId)))
+			.where(and(eq(cm.id, start), eq(cm.conversation_id, conversationId)))
 			.get();
 		if (from)
 			return db
@@ -1648,7 +1682,7 @@ export async function chatLines(
 					and(
 						eq(cm.conversation_id, conversationId),
 						gte(cm.created_at, from.at),
-						ne(cm.id, o.after),
+						o.after ? ne(cm.id, o.after) : undefined,
 					),
 				)
 				.orderBy(asc(cm.created_at), asc(cm.id))
@@ -1671,7 +1705,7 @@ export async function linesFor(_view: "visitor", lines: ChatLine[], now = Date.n
 
 /** Lines as the team sees them (the dashboard, the API). */
 export async function teamLines(lines: ChatLine[], now = Date.now()) {
-	return Promise.all(lines.map(async (l) => teamView(l, await linkKey(l, now))));
+	return Promise.all(lines.map(async (l) => teamView(l, await linkKey(l, now), now)));
 }
 
 /** The team's last line the visitor has seen, for "Seen" under it. */
@@ -1723,6 +1757,11 @@ export async function teamSays(
 		const again = await lineByClientId(x.id, m.client_id);
 		if (again) return again;
 	}
+	const external = isExternalChannel(x.channel);
+	if (external) {
+		const { assertDeliverable } = await import("./omnichannel");
+		await assertDeliverable(x, { text, files: m.attachments?.length ?? 0 }, now);
+	}
 	const at = iso(now);
 	const draft = m.draft ?? null;
 	const author = draft
@@ -1746,6 +1785,7 @@ export async function teamSays(
 				: null,
 		notified_at: x.visitor_email ? null : at,
 		created_at: at,
+		...(external ? { delivery: "sending", delivery_at: at } : {}),
 	};
 	const readRow = actor.reader
 		? db
@@ -1781,25 +1821,17 @@ export async function teamSays(
 				]
 			: []),
 	] as never);
+	await indexMessage("chat", line.id);
 	// The line is saved and the draft gone: what follows must not make the send look failed
 	// (a retry would then find no draft). Failures are reported instead.
 	try {
 		await afterTeamLine(actor, x, line, m, draft, now);
-		if ((x.channel === "whatsapp" || x.channel === "telegram") && text) {
-			const { sendOmnichannelReply } = await import("./omnichannel");
-			await sendOmnichannelReply(
-				x.organization_id,
-				x.channel,
-				x.visitor_context,
-				x.contact_address ?? "",
-				text,
-			);
-		}
 	} catch (error) {
 		console.error("chat: after a team line", error);
 		const { reportError } = await import("./sentry");
 		await reportError(error);
 	}
+	if (external) return (await import("./omnichannel")).deliverLine(x, line, now);
 	return line;
 }
 
@@ -1892,6 +1924,7 @@ export const lineAsReply = (line: ChatLine, x: Conversation) => ({
 	sent_at: line.created_at,
 	created_at: line.created_at,
 	updated_at: line.created_at,
+	delivery: deliveryView(line),
 });
 
 /** A line from Mailroom itself in the chat (both sides see it; nobody is emailed it). */
@@ -2105,6 +2138,8 @@ export interface ChatEmail {
 			content: ArrayBuffer | string;
 		}[];
 	} | null;
+	/** A machine sent it (src/server/auto-mail.ts): the AI doesn't answer it. */
+	automatic?: boolean;
 	now?: number;
 }
 
@@ -2142,6 +2177,25 @@ export async function chatEmailIn(e: ChatEmail): Promise<boolean> {
 	const text = replyText(content);
 	// Too long for a chat line: kept whole as a received email on the usual path, never cut.
 	if (text.length > CHAT_LIMITS.teamText) return false;
+	let member: { id: string; email: string; name: string | null } | undefined;
+	let inbox: Inbox | null = null;
+	if (tag.team) {
+		const widget = await getChatWidget(e.inboxId);
+		const members = await teamMembers(x.organization_id);
+		member = members.find((m) => lower(m.email) === from);
+		const allowed = (widget?.notify ?? []).includes(from) || !!member;
+		if (!allowed || !authentic) return false;
+	} else {
+		if (!x.visitor_email || from !== x.visitor_email) return false;
+		if (!visitorAuthentic) return false;
+		inbox =
+			(await db
+				.select()
+				.from(schema.inboxes)
+				.where(eq(schema.inboxes.id, e.inboxId))
+				.get()) ?? null;
+		if (!inbox) return false;
+	}
 	const files: ChatAttachment[] = [];
 	for (const a of (e.parsed?.attachments ?? []).slice(0, 5)) {
 		const type = lower(a.mimeType ?? "");
@@ -2159,11 +2213,6 @@ export async function chatEmailIn(e: ChatEmail): Promise<boolean> {
 	}
 	const clientId = `ses:${e.sesId}`;
 	if (tag.team) {
-		const widget = await getChatWidget(e.inboxId);
-		const members = await teamMembers(x.organization_id);
-		const member = members.find((m) => lower(m.email) === from);
-		const allowed = (widget?.notify ?? []).includes(from) || !!member;
-		if (!allowed || !authentic) return false;
 		if (!text && !files.length) return true;
 		const name = member?.name || bareName(e.from) || from;
 		await teamSays(
@@ -2181,18 +2230,16 @@ export async function chatEmailIn(e: ChatEmail): Promise<boolean> {
 		);
 		return true;
 	}
-	if (!x.visitor_email || from !== x.visitor_email) return false;
-	if (!visitorAuthentic) return false;
 	if (!text && !files.length) return true;
-	const inbox = await db
-		.select()
-		.from(schema.inboxes)
-		.where(eq(schema.inboxes.id, e.inboxId))
-		.get();
-	if (!inbox) return false;
 	await postVisitorLine(
-		{ conversation: x, inbox },
-		{ text, client_id: clientId, via: "email", attachments: files },
+		{ conversation: x, inbox: inbox as Inbox },
+		{
+			text,
+			client_id: clientId,
+			via: "email",
+			attachments: files,
+			automatic: e.automatic,
+		},
 		{ now },
 	);
 	return true;
@@ -2200,6 +2247,14 @@ export async function chatEmailIn(e: ChatEmail): Promise<boolean> {
 
 /** «Ana López <ana@…>» → «Ana López». */
 const bareName = (from: string) => /^"?(.+?)"?\s*<[^>]+>$/.exec(from.trim())?.[1] ?? null;
+
+/** A display name safe inside a From header (no line breaks, quotes or angle brackets). */
+const headerDisplayName = (s: string) =>
+	s
+		.replace(/[\r\n<>",;\\]+/g, " ")
+		.replace(/\s+/g, " ")
+		.trim()
+		.slice(0, 80);
 
 const escapeHtml = (s: string) =>
 	s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -2366,17 +2421,17 @@ export async function notifyTeam(now = Date.now(), sender?: ChatSender) {
 		byChat.set(l.conversation_id, [...(byChat.get(l.conversation_id) ?? []), l]);
 	let sent = 0;
 	const send = sender ?? (await defaultSender());
+	const { retrying } = await import("./db/retry");
 	for (const [id, lines] of byChat) {
-		const done = () =>
-			db
-				.update(cm)
-				.set({ notified_at: iso(now) })
-				.where(
-					inArray(
-						cm.id,
-						lines.map((l) => l.id),
-					),
+		const done = async () => {
+			for (const part of chunk(lines.map((l) => l.id)))
+				await retrying(() =>
+					db
+						.update(cm)
+						.set({ notified_at: iso(now) })
+						.where(inArray(cm.id, part)),
 				);
+		};
 		const x = await db.select().from(c).where(eq(c.id, id)).get();
 		const inbox = x?.inbox_id
 			? await db.select().from(schema.inboxes).where(eq(schema.inboxes.id, x.inbox_id)).get()
@@ -2463,11 +2518,12 @@ export async function notifyTeam(now = Date.now(), sender?: ChatSender) {
 			footer: `You get these as ${inbox.name}'s chat is set to notify you. Mailroom`,
 			marker: !!from,
 		});
-		const subject = `Chat with ${who}${site ? ` on ${site}` : ""}`;
+		const safeWho = headerDisplayName(who) || "Visitor";
+		const subject = `Chat with ${safeWho}${site ? ` on ${site}` : ""}`;
 		try {
 			if (from) {
 				await send.send(x.organization_id, {
-					from: `${who} via chat <${bareAddress(from)}>`,
+					from: `${safeWho} via chat <${bareAddress(from)}>`,
 					to: widget.notify,
 					reply_to: [taggedAddress(inbox.address, `chat-${x.chat_key}`)],
 					subject,
@@ -2596,12 +2652,13 @@ export async function emailVisitors(now = Date.now(), sender?: ChatSender) {
 				logo: design?.show_logo === false ? null : await emailLogo(x.organization_id),
 			},
 		});
+		const safeTitle = headerDisplayName(title) || "Support";
 		try {
 			await send.send(x.organization_id, {
-				from: `${title} <${bareAddress(from)}>`,
+				from: `${safeTitle} <${bareAddress(from)}>`,
 				to: [x.visitor_email],
 				reply_to: [taggedAddress(inbox.address, `chatv-${x.chat_key}`)],
-				subject: w.subject(title),
+				subject: w.subject(safeTitle),
 				text,
 				html,
 				headers: {
@@ -2732,12 +2789,15 @@ export async function deleteConversationNow(actor: InboxActor, id: string) {
 		.from(schema.receivedEmails)
 		.where(eq(schema.receivedEmails.conversation_id, id));
 	await deleteChatFiles([id]);
-	if (received.length) await bucket()?.delete(received.map((r) => r.key));
+	const receivedKeys = received.map((r) => r.key);
+	for (let i = 0; i < receivedKeys.length; i += 500)
+		await bucket()?.delete(receivedKeys.slice(i, i + 500));
 	await pushToRoom(id, { type: "deleted" });
 	await db.batch([
 		db.delete(schema.receivedEmails).where(eq(schema.receivedEmails.conversation_id, id)),
 		db.delete(c).where(eq(c.id, id)),
 	]);
+	await forgetMessages("conversations", [id]);
 	await logInbox(actor, {
 		brandId: x.organization_id,
 		inboxId: x.inbox_id,

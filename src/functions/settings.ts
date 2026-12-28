@@ -9,6 +9,7 @@ import { logAccess } from "@/server/access-log";
 import { createKey, deleteKey } from "@/server/api-keys";
 import { brandIds, brandIn, viewScope } from "@/server/brands";
 import { db, schema } from "@/server/db";
+import { retrying } from "@/server/db/retry";
 import { sendsReportsHere, withReportsAddress } from "@/server/dmarc-address";
 import { dmarcSummary } from "@/server/dmarc-reports";
 import { dnsHelp } from "@/server/domain-connect";
@@ -429,6 +430,7 @@ export const listKeysFn = createServerFn({ method: "GET" })
 				start: schema.apiKeys.start,
 				permission: schema.apiKeys.permission,
 				domain_id: schema.apiKeys.domain_id,
+				test: schema.apiKeys.test,
 				created_at: schema.apiKeys.created_at,
 				last_used_at: schema.apiKeys.last_used_at,
 			})
@@ -444,15 +446,21 @@ export const createKeyFn = createServerFn({ method: "POST" })
 			name: z.string().min(1).max(100),
 			permission: z.enum(["full", "sending"]),
 			domainId: z.string().nullish(),
+			test: z.boolean().optional(),
 		}),
 	)
 	.handler(({ data, context }) =>
-		createKey({
-			organizationId: context.organizationId,
-			name: data.name,
-			permission: data.permission,
-			domainId: data.domainId,
-			createdBy: context.userId,
+		apiCall(async () => {
+			if (data.permission === "sending" && data.domainId)
+				await domainBrand(context.organizationId, data.domainId);
+			return createKey({
+				organizationId: context.organizationId,
+				name: data.name,
+				permission: data.permission,
+				domainId: data.domainId,
+				test: data.test,
+				createdBy: context.userId,
+			});
 		}),
 	);
 
@@ -495,7 +503,13 @@ export const webhookDeliveriesFn = createServerFn({ method: "GET" })
 
 export const createWebhookFn = createServerFn({ method: "POST" })
 	.middleware([can("developers:webhooks")])
-	.validator(z.object({ url: z.string(), events: z.array(z.string()) }))
+	.validator(
+		z.object({
+			url: z.string(),
+			events: z.array(z.string()),
+			skip_stale_retries: z.boolean().optional(),
+		}),
+	)
 	.handler(({ data, context }) => apiCall(() => createWebhook(context.organizationId, data)));
 
 export const updateWebhookFn = createServerFn({ method: "POST" })
@@ -506,6 +520,7 @@ export const updateWebhookFn = createServerFn({ method: "POST" })
 			url: z.string().optional(),
 			events: z.array(z.string()).optional(),
 			enabled: z.boolean().optional(),
+			skip_stale_retries: z.boolean().optional(),
 		}),
 	)
 	.handler(({ data: { id, ...rest }, context }) =>
@@ -714,11 +729,11 @@ export const restoreSuppressionFn = createServerFn({ method: "POST" })
 	.validator(
 		z.object({
 			brand: z.string(),
-			address: z.string().max(320),
+			address: z.string().trim().min(1).max(320),
 			reason: z.enum(SUPPRESSION_REASONS),
 			detail: z.string().max(300).nullish(),
 			email_id: z.string().nullish(),
-			created_at: z.string(),
+			created_at: z.string().min(1).max(64),
 		}),
 	)
 	.handler(async ({ data: { brand, ...row }, context }) => {
@@ -736,16 +751,18 @@ export const restoreSuppressionFn = createServerFn({ method: "POST" })
 					)
 					.get()
 			: null;
-		await db
-			.insert(schema.suppressions)
-			.values({
-				...row,
-				organization_id,
-				address: row.address.trim().toLowerCase(),
-				detail: row.detail ?? null,
-				email_id: email?.id ?? null,
-			})
-			.onConflictDoNothing();
+		await retrying(() =>
+			db
+				.insert(schema.suppressions)
+				.values({
+					...row,
+					organization_id,
+					address: row.address.trim().toLowerCase(),
+					detail: row.detail ?? null,
+					email_id: email?.id ?? null,
+				})
+				.onConflictDoNothing(),
+		);
 		return { ok: true };
 	});
 

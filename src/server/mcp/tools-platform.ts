@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { AccessError } from "../access";
+import { maskDigits } from "../../lib/permissions";
 import { aiAssistEmailCopy, triageConversationWithAi } from "../ai";
 import {
 	addKnowledgeSource,
@@ -7,18 +7,25 @@ import {
 	deleteKnowledgeSource,
 	listAiActions,
 	listKnowledgeSources,
+	refreshKnowledgeSource,
 	saveAiAction,
 } from "../ai-knowledge";
 import { listBillingConnectors } from "../billing-connectors";
 import { brandIds, brandIn } from "../brands";
-import { deleteCompany, getCompany, listCompanies, upsertCompany } from "../companies";
-import { importContactsBundle, importHelpArticlesBundle } from "../importers";
+import {
+	deleteCompany,
+	getCompany,
+	listCompanies,
+	setCompanyPortal,
+	upsertCompany,
+} from "../companies";
+import { IMPORT_PROVIDERS, importContactsBundle, importHelpArticlesBundle } from "../importers";
 import {
 	linkConversationIssue,
 	listConversationIssues,
 	unlinkConversationIssue,
 } from "../issue-links";
-import { listOmnichannelSettings } from "../omnichannel";
+import { listOmnichannelSettings, retryDelivery } from "../omnichannel";
 import {
 	COMPONENT_STATUSES,
 	createStatusIncident,
@@ -33,20 +40,17 @@ import {
 import { getBrandTransport, transportView } from "../transports";
 import { saveDomainWarmup } from "../warmup";
 import { personActor } from "./inbox-tools";
-import { oneBrand, organization, type Tool } from "./kit";
-import type { McpContext, Membership } from "./tools";
-
-function orgFor(ctx: McpContext, ref: string | undefined, perm?: string): Membership {
-	const found = ref
-		? ctx.organizations.find(
-				(o) => o.id === ref || o.slug === ref || o.handle === ref || o.name === ref,
-			)
-		: ctx.organizations[0];
-	if (!found) throw new Error("Organization not found");
-	if (perm && !found.access.can(perm as never))
-		throw new AccessError("You don't have permission for that");
-	return found;
-}
+import {
+	assertHttpUrl,
+	assertNoCrlf,
+	assertSafePublicUrl,
+	domainOf,
+	forbidden,
+	oneBrand,
+	orgAt,
+	organization,
+	type Tool,
+} from "./kit";
 
 async function resolveBrand(orgId: string, ref: string | undefined) {
 	return ref ? brandIn(orgId, ref) : orgId;
@@ -71,7 +75,7 @@ export const PLATFORM_TOOLS: Tool[] = [
 		},
 		readOnly: true,
 		run: async (a, ctx) => {
-			const org = orgFor(ctx, a.organization as string | undefined);
+			const org = orgAt(ctx, a.organization);
 			const brands = a.brand
 				? [await resolveBrand(org.id, a.brand as string)]
 				: await brandIds(org.id);
@@ -93,8 +97,21 @@ export const PLATFORM_TOOLS: Tool[] = [
 		},
 		readOnly: true,
 		run: async (a, ctx) => {
-			const org = orgFor(ctx, a.organization as string | undefined);
-			return getCompany(await brandIds(org.id), a.id as string);
+			const org = orgAt(ctx, a.organization);
+			const found = await getCompany(await brandIds(org.id), a.id as string);
+			if (!org.masked) return found;
+			return {
+				...found,
+				contacts: found.contacts.map((c) => ({
+					...c,
+					email: maskDigits(c.email),
+				})),
+				conversations: found.conversations.map((cv) => ({
+					...cv,
+					subject: maskDigits(cv.subject),
+					contact: maskDigits(cv.contact),
+				})),
+			};
 		},
 	},
 	{
@@ -116,10 +133,43 @@ export const PLATFORM_TOOLS: Tool[] = [
 			notes: z.string().max(10_000).nullable().optional(),
 		},
 		run: async (a, ctx) => {
-			const org = orgFor(ctx, a.organization as string | undefined, "contacts:edit");
-			const brandId = await resolveBrand(org.id, a.brand as string | undefined);
+			const org = orgAt(ctx, a.organization, "contacts:edit");
+			if (typeof a.website === "string" && a.website.trim()) {
+				assertHttpUrl(a.website, "website");
+			}
 			const { organization: _o, brand: _b, id, ...rest } = a;
+			let brandId: string;
+			if (typeof id === "string" && id.trim()) {
+				const existing = await getCompany(await brandIds(org.id), id);
+				brandId = existing.company.brand_id;
+			} else {
+				brandId = await resolveBrand(org.id, a.brand as string | undefined);
+			}
 			return upsertCompany(brandId, rest, { id: id as string | undefined });
+		},
+	},
+	{
+		name: "set_company_portal_sharing",
+		title: "Share a company's tickets in the customer portal",
+		description:
+			"Let chosen people of a company read each other's support tickets in the customer portal. Off until turned on for the company, and only for the contacts included by id (get_company lists them, with portal_access); sharing an email domain never counts.",
+		input: {
+			organization,
+			id: z.string().describe("Company id (cmp_…)."),
+			sharing: z.boolean().optional().describe("Turn sharing on or off for the company."),
+			include: z
+				.array(z.string())
+				.max(200)
+				.optional()
+				.describe(
+					"Contact ids who may read the company's tickets, and whose tickets show.",
+				),
+			exclude: z.array(z.string()).max(200).optional().describe("Contact ids to leave out."),
+		},
+		run: async (a, ctx) => {
+			const org = orgAt(ctx, a.organization, "settings:manage");
+			const { organization: _o, id, ...change } = a;
+			return setCompanyPortal(await brandIds(org.id), id as string, change);
 		},
 	},
 	{
@@ -132,7 +182,7 @@ export const PLATFORM_TOOLS: Tool[] = [
 		},
 		destructive: true,
 		run: async (a, ctx) => {
-			const org = orgFor(ctx, a.organization as string | undefined, "contacts:edit");
+			const org = orgAt(ctx, a.organization, "contacts:edit");
 			return deleteCompany(await brandIds(org.id), a.id as string);
 		},
 	},
@@ -144,7 +194,7 @@ export const PLATFORM_TOOLS: Tool[] = [
 		input: { organization, brand: oneBrand },
 		readOnly: true,
 		run: async (a, ctx) => {
-			const org = orgFor(ctx, a.organization as string | undefined);
+			const org = orgAt(ctx, a.organization);
 			const brands = a.brand
 				? [await resolveBrand(org.id, a.brand as string)]
 				: await brandIds(org.id);
@@ -162,8 +212,8 @@ export const PLATFORM_TOOLS: Tool[] = [
 		},
 		readOnly: true,
 		run: async (a, ctx) => {
-			orgFor(ctx, a.organization as string | undefined);
-			return listConversationIssues(a.conversation_id as string);
+			const org = orgAt(ctx, a.organization);
+			return listConversationIssues(await personActor(org, ctx), a.conversation_id as string);
 		},
 	},
 	{
@@ -173,17 +223,16 @@ export const PLATFORM_TOOLS: Tool[] = [
 			"Attach a GitHub issue, Linear issue or external ticket URL to a conversation so closing the issue automatically posts an internal note and reopens the thread.",
 		input: {
 			organization,
-			brand: oneBrand,
 			conversation_id: z.string(),
 			url: z.string().url(),
 			title: z.string().max(200).optional(),
 			reopen_on_close: z.boolean().optional(),
 		},
 		run: async (a, ctx) => {
-			const org = orgFor(ctx, a.organization as string | undefined, "inbox:reply");
-			const brandId = await resolveBrand(org.id, a.brand as string | undefined);
+			const org = orgAt(ctx, a.organization, "inbox:reply");
+			assertHttpUrl(a.url as string, "url");
 			return linkConversationIssue(
-				brandId,
+				await personActor(org, ctx),
 				a.conversation_id as string,
 				{
 					url: a.url,
@@ -205,8 +254,12 @@ export const PLATFORM_TOOLS: Tool[] = [
 		},
 		destructive: true,
 		run: async (a, ctx) => {
-			orgFor(ctx, a.organization as string | undefined, "inbox:reply");
-			return unlinkConversationIssue(a.conversation_id as string, a.issue_link_id as string);
+			const org = orgAt(ctx, a.organization, "inbox:reply");
+			return unlinkConversationIssue(
+				await personActor(org, ctx),
+				a.conversation_id as string,
+				a.issue_link_id as string,
+			);
 		},
 	},
 	{
@@ -217,7 +270,7 @@ export const PLATFORM_TOOLS: Tool[] = [
 		input: { organization, brand: oneBrand },
 		readOnly: true,
 		run: async (a, ctx) => {
-			const org = orgFor(ctx, a.organization as string | undefined);
+			const org = orgAt(ctx, a.organization);
 			const brandId = await resolveBrand(org.id, a.brand as string | undefined);
 			return transportView(await getBrandTransport(brandId));
 		},
@@ -226,21 +279,25 @@ export const PLATFORM_TOOLS: Tool[] = [
 		name: "import_contacts_bundle",
 		title: "Import contacts & companies from CSV or JSON",
 		description:
-			"Bulk import contacts from a CSV or JSON export (Mailchimp, Beehiiv, Loops, Resend, Intercom), auto-creating custom properties and syncing B2B companies.",
+			"Bulk import or dry-run preview contacts from CSV/JSON exports (Mailchimp, Beehiiv, Loops, Resend, Intercom, Zendesk, Substack, Kit, SendGrid, Postmark), auto-detecting the provider, preserving unsubscribes/suppressions, auto-creating properties and syncing B2B companies.",
 		input: {
 			organization,
 			brand: oneBrand,
-			source: z.enum(["csv", "json"]),
+			source: z.enum(["auto", "csv", "json"]).optional(),
+			provider: z.enum(["auto", ...IMPORT_PROVIDERS]).optional(),
 			content: z.string().min(1).max(200_000),
 			segment_id: z.string().optional(),
+			dry_run: z.boolean().optional(),
 		},
 		run: async (a, ctx) => {
-			const org = orgFor(ctx, a.organization as string | undefined, "contacts:edit");
+			const org = orgAt(ctx, a.organization, "contacts:import");
 			const brandId = await resolveBrand(org.id, a.brand as string | undefined);
 			return importContactsBundle(brandId, {
-				source: a.source as "csv" | "json",
+				source: (a.source as "auto" | "csv" | "json" | undefined) ?? "auto",
+				provider: a.provider as "auto" | (typeof IMPORT_PROVIDERS)[number] | undefined,
 				content: a.content as string,
 				segment_id: a.segment_id as string | undefined,
+				dryRun: a.dry_run as boolean | undefined,
 			});
 		},
 	},
@@ -248,21 +305,25 @@ export const PLATFORM_TOOLS: Tool[] = [
 		name: "import_help_articles_bundle",
 		title: "Import Help Center articles from JSON",
 		description:
-			"Bulk import Help Center articles from an Intercom, Zendesk or Crisp JSON export.",
+			"Bulk import or dry-run preview Help Center articles from an Intercom, Zendesk or Crisp JSON export.",
 		input: {
 			organization,
 			brand: oneBrand,
+			provider: z.enum(["auto", ...IMPORT_PROVIDERS]).optional(),
 			content: z.string().min(1).max(500_000),
 			publish: z.boolean().optional(),
+			dry_run: z.boolean().optional(),
 		},
 		run: async (a, ctx) => {
-			const org = orgFor(ctx, a.organization as string | undefined, "help:edit");
+			const org = orgAt(ctx, a.organization, "help:edit");
 			const brandId = await resolveBrand(org.id, a.brand as string | undefined);
 			return importHelpArticlesBundle(
 				brandId,
 				{
+					provider: a.provider as "auto" | (typeof IMPORT_PROVIDERS)[number] | undefined,
 					content: a.content as string,
 					publish: a.publish as boolean | undefined,
+					dryRun: a.dry_run as boolean | undefined,
 				},
 				ctx.userId,
 			);
@@ -279,7 +340,7 @@ export const PLATFORM_TOOLS: Tool[] = [
 		},
 		openWorld: true,
 		run: async (a, ctx) => {
-			const org = orgFor(ctx, a.organization as string | undefined, "inbox:reply");
+			const org = orgAt(ctx, a.organization, "inbox:reply");
 			const actor = await personActor(org, ctx);
 			return triageConversationWithAi(actor, a.conversation_id as string);
 		},
@@ -298,7 +359,10 @@ export const PLATFORM_TOOLS: Tool[] = [
 		},
 		openWorld: true,
 		run: async (a, ctx) => {
-			const org = orgFor(ctx, a.organization as string | undefined);
+			const org = orgAt(ctx, a.organization);
+			if (!org.access.can("broadcasts:edit") && !org.access.can("templates:edit")) {
+				throw forbidden(org, "broadcasts:edit");
+			}
 			return aiAssistEmailCopy(org.id, {
 				mode: a.mode as "subjects" | "rewrite" | "spam_check",
 				subject: a.subject as string | undefined,
@@ -315,7 +379,7 @@ export const PLATFORM_TOOLS: Tool[] = [
 		input: { organization },
 		readOnly: true,
 		run: async (a, ctx) => {
-			const org = orgFor(ctx, a.organization as string | undefined);
+			const org = orgAt(ctx, a.organization);
 			return listKnowledgeSources(org.id);
 		},
 	},
@@ -333,9 +397,24 @@ export const PLATFORM_TOOLS: Tool[] = [
 		},
 		openWorld: true,
 		run: async (a, ctx) => {
-			const org = orgFor(ctx, a.organization as string | undefined, "settings:manage");
+			const org = orgAt(ctx, a.organization, "settings:manage");
+			if (typeof a.url === "string" && a.url.trim()) {
+				assertSafePublicUrl(a.url, "url");
+			}
 			const { organization: _o, ...rest } = a;
 			return addKnowledgeSource(org.id, rest);
+		},
+	},
+	{
+		name: "refresh_knowledge_source",
+		title: "Read a knowledge source again",
+		description:
+			"Crawl a web page or sitemap source again so the AI agent answers from what it says now. If it can't be read, what it said before stays and last_error says why.",
+		input: { organization, id: z.string() },
+		openWorld: true,
+		run: async (a, ctx) => {
+			const org = orgAt(ctx, a.organization, "settings:manage");
+			return refreshKnowledgeSource(org.id, a.id as string);
 		},
 	},
 	{
@@ -345,7 +424,7 @@ export const PLATFORM_TOOLS: Tool[] = [
 		input: { organization, id: z.string() },
 		destructive: true,
 		run: async (a, ctx) => {
-			const org = orgFor(ctx, a.organization as string | undefined, "settings:manage");
+			const org = orgAt(ctx, a.organization, "settings:manage");
 			return deleteKnowledgeSource(org.id, a.id as string);
 		},
 	},
@@ -356,14 +435,15 @@ export const PLATFORM_TOOLS: Tool[] = [
 		input: { organization },
 		readOnly: true,
 		run: async (a, ctx) => {
-			const org = orgFor(ctx, a.organization as string | undefined);
+			const org = orgAt(ctx, a.organization);
 			return listAiActions(org.id);
 		},
 	},
 	{
 		name: "save_ai_action",
 		title: "Save a custom AI HTTP action",
-		description: "Create or update an SSRF-guarded HTTPS tool for the AI support agent.",
+		description:
+			"Create or update an HTTPS tool for the AI support agent. {{email}}, {{user_id}}, {{conversation_id}} and {{subject}} in the URL or body are filled in by Mailroom with the verified customer's own; any other placeholder ({{order_id}}) by the agent from the conversation. needs.blocked says why the agent can't run it as it is.",
 		input: {
 			organization,
 			id: z.string().optional(),
@@ -374,9 +454,31 @@ export const PLATFORM_TOOLS: Tool[] = [
 			headers: z.record(z.string(), z.string()).optional(),
 			body_template: z.string().nullable().optional(),
 			enabled: z.boolean().optional(),
+			run_alone: z
+				.boolean()
+				.optional()
+				.describe(
+					"For a POST, which changes something: let the agent run it without a person. Off unless the organization says so; confirm with the person first.",
+				),
+			public_data: z
+				.boolean()
+				.optional()
+				.describe(
+					"What it answers is public, so it may run for customers whose identity isn't verified.",
+				),
 		},
 		run: async (a, ctx) => {
-			const org = orgFor(ctx, a.organization as string | undefined, "settings:manage");
+			const org = orgAt(ctx, a.organization, "settings:manage");
+			assertSafePublicUrl(a.url as string, "url", {
+				httpsOnly: true,
+				allowTemplatePlaceholders: true,
+			});
+			if (a.headers && typeof a.headers === "object") {
+				for (const [k, v] of Object.entries(a.headers as Record<string, string>)) {
+					assertNoCrlf(k, "headers");
+					assertNoCrlf(v, `headers.${k}`);
+				}
+			}
 			const { organization: _o, ...rest } = a;
 			return saveAiAction(org.id, rest);
 		},
@@ -388,7 +490,7 @@ export const PLATFORM_TOOLS: Tool[] = [
 		input: { organization, id: z.string() },
 		destructive: true,
 		run: async (a, ctx) => {
-			const org = orgFor(ctx, a.organization as string | undefined, "settings:manage");
+			const org = orgAt(ctx, a.organization, "settings:manage");
 			return deleteAiAction(org.id, a.id as string);
 		},
 	},
@@ -399,7 +501,7 @@ export const PLATFORM_TOOLS: Tool[] = [
 		input: { organization },
 		readOnly: true,
 		run: async (a, ctx) => {
-			const org = orgFor(ctx, a.organization as string | undefined);
+			const org = orgAt(ctx, a.organization);
 			return getStatusPageData(org.id);
 		},
 	},
@@ -414,7 +516,7 @@ export const PLATFORM_TOOLS: Tool[] = [
 			portal_enabled: z.boolean().optional(),
 		},
 		run: async (a, ctx) => {
-			const org = orgFor(ctx, a.organization as string | undefined, "settings:manage");
+			const org = orgAt(ctx, a.organization, "settings:manage");
 			const { organization: _o, ...rest } = a;
 			return savePublicPagesSettings(org.id, rest);
 		},
@@ -431,7 +533,7 @@ export const PLATFORM_TOOLS: Tool[] = [
 			status: z.enum(COMPONENT_STATUSES).default("operational"),
 		},
 		run: async (a, ctx) => {
-			const org = orgFor(ctx, a.organization as string | undefined, "settings:manage");
+			const org = orgAt(ctx, a.organization, "settings:manage");
 			const { organization: _o, ...rest } = a;
 			return saveStatusComponent(org.id, rest);
 		},
@@ -443,7 +545,7 @@ export const PLATFORM_TOOLS: Tool[] = [
 		input: { organization, id: z.string() },
 		destructive: true,
 		run: async (a, ctx) => {
-			const org = orgFor(ctx, a.organization as string | undefined, "settings:manage");
+			const org = orgAt(ctx, a.organization, "settings:manage");
 			return deleteStatusComponent(org.id, a.id as string);
 		},
 	},
@@ -462,7 +564,7 @@ export const PLATFORM_TOOLS: Tool[] = [
 			component_status: z.enum(COMPONENT_STATUSES).optional(),
 		},
 		run: async (a, ctx) => {
-			const org = orgFor(ctx, a.organization as string | undefined, "settings:manage");
+			const org = orgAt(ctx, a.organization, "settings:manage");
 			const { organization: _o, ...rest } = a;
 			return createStatusIncident(org.id, rest, ctx.userId);
 		},
@@ -479,7 +581,7 @@ export const PLATFORM_TOOLS: Tool[] = [
 			component_status: z.enum(COMPONENT_STATUSES).optional(),
 		},
 		run: async (a, ctx) => {
-			const org = orgFor(ctx, a.organization as string | undefined, "settings:manage");
+			const org = orgAt(ctx, a.organization, "settings:manage");
 			const { organization: _o, ...rest } = a;
 			return postIncidentUpdate(org.id, rest, ctx.userId);
 		},
@@ -492,8 +594,28 @@ export const PLATFORM_TOOLS: Tool[] = [
 		input: { organization },
 		readOnly: true,
 		run: async (a, ctx) => {
-			const org = orgFor(ctx, a.organization as string | undefined);
+			const org = orgAt(ctx, a.organization);
 			return listOmnichannelSettings(org.id);
+		},
+	},
+	{
+		name: "retry_chat_delivery",
+		title: "Send a WhatsApp or Telegram reply again",
+		description:
+			"Send again a reply WhatsApp or Telegram didn't deliver: in get_conversation, a chat line whose delivery.state is \"failed\" (delivery.error says why). It stays the same line. When the error says it may have arrived, sending it again can deliver it twice. WhatsApp takes replies only within 24 hours of the customer's last message.",
+		input: {
+			organization,
+			conversation_id: z.string(),
+			line_id: z.string().describe("The chat line's id."),
+		},
+		openWorld: true,
+		run: async (a, ctx) => {
+			const org = orgAt(ctx, a.organization, "inbox:reply");
+			return retryDelivery(
+				await personActor(org, ctx),
+				a.conversation_id as string,
+				a.line_id as string,
+			);
 		},
 	},
 	{
@@ -512,9 +634,10 @@ export const PLATFORM_TOOLS: Tool[] = [
 			pause_bounce_rate: z.number().min(0.005).max(0.2).optional(),
 		},
 		run: async (a, ctx) => {
-			const org = orgFor(ctx, a.organization as string | undefined, "domains:manage");
-			const { organization: _o, domain_id, ...rest } = a;
-			return saveDomainWarmup(org.id, domain_id as string, rest);
+			const org = orgAt(ctx, a.organization, "domains:manage");
+			const d = await domainOf(org.id, a.domain_id as string);
+			const { organization: _o, domain_id: _d, ...rest } = a;
+			return saveDomainWarmup(org.id, d.id, rest);
 		},
 	},
 ];

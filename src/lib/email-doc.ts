@@ -228,7 +228,7 @@ const RENAME: Record<string, string> = { b: "strong", i: "em", div: "p", strike:
  */
 export function cleanRich(html: string) {
 	const src = str(html, 100_000)
-		.replace(/<(script|style|head|title|template)[^>]*>[\s\S]*?<\/\1>/gi, "")
+		.replace(/<(script|style|head|title|template)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "")
 		.replace(/<!--[\s\S]*?-->/g, "");
 	let out = "";
 	let i = 0;
@@ -238,7 +238,7 @@ export function cleanRich(html: string) {
 		i = m.index + m[0].length;
 		const closing = m[1] === "/";
 		const raw = (m[2] as string).toLowerCase();
-		const name = RENAME[raw] ?? raw;
+		const name = Object.hasOwn(RENAME, raw) ? (RENAME[raw] as string) : raw;
 		if (!ALLOWED.has(name)) continue;
 		if (name === "br") {
 			out += "<br>";
@@ -249,7 +249,7 @@ export function cleanRich(html: string) {
 			continue;
 		}
 		if (name === "a") {
-			const href = /href\s*=\s*("([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(m[3] ?? "");
+			const href = /(?:^|\s)href\s*=\s*("([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(m[3] ?? "");
 			const url = safeUrl(decode(href?.[2] ?? href?.[3] ?? href?.[4] ?? ""));
 			out += url ? `<a href="${attr(url)}">` : "<a>";
 			continue;
@@ -448,11 +448,12 @@ export function evaluateBlockCondition(
 		return cond.op === "neq" ? !has : has;
 	}
 	const vals = ctx.values ?? {};
+	const ownVal = (k: string) => (Object.hasOwn(vals, k) ? vals[k] : undefined);
 	const lookup =
-		vals[field] ??
-		vals[`contact.${field}`] ??
-		vals[field.replace(/^contact\./i, "")] ??
-		vals[field.toUpperCase()];
+		ownVal(field) ??
+		ownVal(`contact.${field}`) ??
+		ownVal(field.replace(/^contact\./i, "")) ??
+		ownVal(field.toUpperCase());
 	const strVal = lookup === null || lookup === undefined ? "" : String(lookup).trim();
 	const lower = strVal.toLowerCase();
 	switch (cond.op) {
@@ -479,19 +480,19 @@ export function hasBlockConditions(doc: EmailDoc | null | undefined): boolean {
 }
 
 export function filterDocForContact(doc: EmailDoc, ctx?: BlockEvalContext): EmailDoc {
-	return ctx ? keepBlocks(doc, (b) => evaluateBlockCondition(b.show_if, ctx)) : doc;
-}
-
-/** The email as anyone may read it (its web page): without the blocks meant for some contacts. */
-export const publicDoc = (doc: EmailDoc | null) => doc && keepBlocks(doc, (b) => !b.show_if);
-
-function keepBlocks(doc: EmailDoc, keep: (b: Block) => boolean): EmailDoc {
-	if (!hasBlockConditions(doc)) return doc;
-	const blocks = doc.blocks.filter(keep).flatMap((b): Block[] => {
-		if (b.type !== "columns") return [b];
-		const [c0, c1] = [b.columns[0].filter(keep), b.columns[1].filter(keep)];
-		return c0.length || c1.length ? [{ ...b, columns: [c0, c1] }] : [];
-	});
+	if (!ctx || !hasBlockConditions(doc)) return doc;
+	const blocks: Block[] = [];
+	for (const b of doc.blocks) {
+		if (!evaluateBlockCondition(b.show_if, ctx)) continue;
+		if (b.type === "columns") {
+			const c0 = b.columns[0].filter((x) => evaluateBlockCondition(x.show_if, ctx));
+			const c1 = b.columns[1].filter((x) => evaluateBlockCondition(x.show_if, ctx));
+			if (!c0.length && !c1.length) continue;
+			blocks.push({ ...b, columns: [c0, c1] });
+		} else {
+			blocks.push(b);
+		}
+	}
 	return { ...doc, blocks };
 }
 
@@ -541,7 +542,8 @@ function face(v: unknown): FontFace | null {
 					.trim()
 					.slice(0, 40)
 			: "";
-	const url = typeof f.url === "string" && /^https?:\/\/[^\s"'()<>]+$/i.test(f.url) ? f.url : "";
+	const url =
+		typeof f.url === "string" && /^https?:\/\/[^\s"'()<>\\]+$/i.test(f.url) ? f.url : "";
 	return family && url ? { family, url } : null;
 }
 
@@ -552,7 +554,7 @@ export function parseDoc(raw: unknown): EmailDoc | null {
 	const t = r.theme ?? {};
 	const d = DEFAULT_THEME;
 	const font = (v: unknown, def: FontKey): FontKey =>
-		typeof v === "string" && v in FONTS ? (v as FontKey) : def;
+		typeof v === "string" && Object.hasOwn(FONTS, v) ? (v as FontKey) : def;
 	const theme: Theme = {
 		background: color(t.background, d.background),
 		surface: color(t.surface, d.surface),
@@ -681,8 +683,11 @@ export function blockInner(b: Block, t: Theme, inner = t.width - t.padding * 2):
 			const fg = b.color ? onColor(b.color) : t.button_text;
 			const label = esc(b.label || "Button");
 			const rad = Math.min(r, 24);
+			// Outlook on Windows (Word's engine) ignores padding on a link: the cell gives the button its
+			// room there (mso-padding-alt), and the link's own padding is turned off so Outlook versions
+			// that do read it don't add it twice. Everywhere else the link is the button.
 			const a = `<a href="${attr(b.url || "#")}" style="display:${b.full ? "block" : "inline-block"};background:${bg};color:${fg};font-family:${font};font-size:${t.size}px;font-weight:600;line-height:1.2;text-decoration:none;padding:14px 26px;border-radius:${rad}px;mso-padding-alt:0;text-align:center;">${label}</a>`;
-			return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr><td align="${b.align}" style="text-align:${b.align};"><table role="presentation" ${b.full ? 'width="100%" ' : ""}cellpadding="0" cellspacing="0" border="0" style="${b.full ? "width:100%;" : ""}display:${b.full ? "table" : "inline-table"};"><tr><td align="center" bgcolor="${bg}" style="border-radius:${rad}px;">${a}</td></tr></table></td></tr></table>`;
+			return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr><td align="${b.align}" style="text-align:${b.align};"><table role="presentation" ${b.full ? 'width="100%" ' : ""}cellpadding="0" cellspacing="0" border="0" style="${b.full ? "width:100%;" : ""}display:${b.full ? "table" : "inline-table"};border-collapse:separate;"><tr><td align="center" valign="middle" bgcolor="${bg}" style="border-radius:${rad}px;mso-padding-alt:14px 26px;">${a}</td></tr></table></td></tr></table>`;
 		}
 		case "image": {
 			if (!b.src)
@@ -848,7 +853,11 @@ export function layoutOf(blocks: Block[], t: Theme) {
 	});
 }
 
-/** The whole email. */
+/**
+ * The whole email. Outlook on Windows reads neither max-width nor a link's padding, so what it
+ * needs is in comments only it reads (a table of the email's width around the box, and 96 dpi so
+ * pixels stay pixels on scaled screens) and in mso- styles others skip.
+ */
 export function renderEmail(doc: EmailDoc, o: { title?: string; context?: BlockEvalContext } = {}) {
 	const resolved = o.context ? filterDocForContact(doc, o.context) : doc;
 	const t = resolved.theme;
@@ -889,7 +898,7 @@ export function renderEmail(doc: EmailDoc, o: { title?: string; context?: BlockE
 		})
 		.join("\n");
 	return `<!doctype html>
-<html lang="en" xmlns="http://www.w3.org/1999/xhtml">
+<html lang="en" xmlns="http://www.w3.org/1999/xhtml" xmlns:o="urn:schemas-microsoft-com:office:office">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -897,6 +906,7 @@ export function renderEmail(doc: EmailDoc, o: { title?: string; context?: BlockE
 <meta name="color-scheme" content="light only">
 <meta name="supported-color-schemes" content="light only">
 <title>${esc(o.title ?? "")}</title>
+<!--[if mso]><xml><o:OfficeDocumentSettings><o:PixelsPerInch>96</o:PixelsPerInch></o:OfficeDocumentSettings></xml><![endif]-->
 ${fonts.length ? `<link href="https://fonts.googleapis.com/css2?${fonts.map((f) => `family=${f}`).join("&")}&display=swap" rel="stylesheet">` : ""}
 <style>
 ${faces}
@@ -918,9 +928,11 @@ h1,h2,h3{margin:0}
 <body style="margin:0;padding:0;background:${t.background};">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="${t.background}" style="background:${t.background};">
 <tr><td class="mr-outer" align="center" style="padding:32px 12px;">
+<!--[if mso]><table role="presentation" align="center" width="${t.width}" cellpadding="0" cellspacing="0" border="0"><tr><td width="${t.width}"><![endif]-->
 <table role="presentation" class="mr-box" width="${t.width}" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:${t.width}px;background:${t.surface};border-radius:${t.radius}px;font-family:${bodyStack(t)};">
 ${rows}
 </table>
+<!--[if mso]></td></tr></table><![endif]-->
 </td></tr>
 </table>
 </body>

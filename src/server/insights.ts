@@ -1,6 +1,7 @@
 import { and, gte, isNotNull, sql } from "drizzle-orm";
 import { PROVIDERS, type Provider, providerOf } from "../lib/providers";
 import { db, schema } from "./db";
+import { HUMAN_COUNTS, humanSums } from "./human";
 import { health, inScope, rate, type Scope } from "./queries";
 import { iso, lastDays } from "./time";
 
@@ -22,6 +23,11 @@ export interface GroupStats {
 	complained: number;
 	opened: number;
 	clicked: number;
+	/** The ones a person opened and clicked (src/server/human.ts), and their rates. */
+	human_opened: number;
+	human_clicked: number;
+	humanOpenRate: number;
+	humanClickRate: number;
 	deliveryRate: number;
 	bounceRate: number;
 	complaintRate: number;
@@ -38,6 +44,8 @@ export function groupStats(r: {
 	complained: number;
 	opened: number;
 	clicked: number;
+	human_opened: number;
+	human_clicked: number;
 }): GroupStats {
 	const n = (v: unknown) => Number(v) || 0;
 	const sent = n(r.sent);
@@ -46,6 +54,8 @@ export function groupStats(r: {
 	const complained = n(r.complained);
 	const opened = n(r.opened);
 	const clicked = n(r.clicked);
+	const human_opened = n(r.human_opened);
+	const human_clicked = n(r.human_clicked);
 	const h = health({
 		sent,
 		delivered,
@@ -53,6 +63,8 @@ export function groupStats(r: {
 		complained,
 		opened,
 		clicked,
+		human_opened,
+		human_clicked,
 		soft_bounced: 0,
 		failed: 0,
 		delayed: 0,
@@ -65,6 +77,10 @@ export function groupStats(r: {
 		complained,
 		opened,
 		clicked,
+		human_opened,
+		human_clicked,
+		humanOpenRate: rate(human_opened, delivered),
+		humanClickRate: rate(human_clicked, delivered),
 		deliveryRate: rate(delivered, sent),
 		openRate: rate(opened, delivered),
 		clickRate: rate(clicked, delivered),
@@ -75,6 +91,18 @@ export function groupStats(r: {
 	};
 }
 
+/** A group with nothing in it. */
+export const NO_EMAILS = {
+	sent: 0,
+	delivered: 0,
+	bounced: 0,
+	complained: 0,
+	opened: 0,
+	clicked: 0,
+	human_opened: 0,
+	human_clicked: 0,
+};
+
 /** What counts per email: only ones that went to SES (suppressed and failed ones never did). */
 const COUNTS = {
 	sent: sql<number>`COUNT(*)`,
@@ -83,6 +111,7 @@ const COUNTS = {
 	complained: sql<number>`COUNT(${e.complained_at})`,
 	opened: sql<number>`COUNT(${e.opened_at})`,
 	clicked: sql<number>`COUNT(${e.clicked_at})`,
+	...HUMAN_COUNTS,
 };
 const wentOut = sql`${e.sent_at} IS NOT NULL`;
 
@@ -134,16 +163,15 @@ export async function statsByTag(scope: Scope, days: number, now = Date.now(), l
 				inScope(e.organization_id, scope),
 				gte(e.created_at, iso(now - days * DAY)),
 				sql`${e.tags} IS NOT NULL`,
+				sql`json_extract(t.value, '$.name') IS NOT NULL`,
+				sql`substr(json_extract(t.value, '$.name'), 1, 9) != 'mailroom_'`,
 				wentOut,
 			),
 		)
 		.groupBy(sql`1, 2`)
 		.orderBy(sql`3 DESC`)
-		.limit(limit + 20);
-	return rows
-		.filter((r) => r.name && !r.name.startsWith("mailroom_"))
-		.slice(0, limit)
-		.map((r) => ({ name: r.name, value: r.value ?? "", ...groupStats(r) }));
+		.limit(limit);
+	return rows.map((r) => ({ name: r.name, value: r.value ?? "", ...groupStats(r) }));
 }
 
 /**
@@ -151,7 +179,7 @@ export async function statsByTag(scope: Scope, days: number, now = Date.now(), l
  * own SES tenant, so their bounces and complaints don't touch receipts and codes).
  */
 export async function statsByStream(scope: Scope, days: number, now = Date.now()) {
-	const from = lastDays(days, now)[0] as string;
+	const from = lastDays(Math.max(1, days), now)[0] as string;
 	const ds = schema.domainStats;
 	const d = schema.domains;
 	const rows = await db
@@ -163,13 +191,14 @@ export async function statsByStream(scope: Scope, days: number, now = Date.now()
 			complained: sql<number>`SUM(${ds.complained})`,
 			opened: sql<number>`SUM(${ds.opened})`,
 			clicked: sql<number>`SUM(${ds.clicked})`,
+			...humanSums(ds),
 		})
 		.from(ds)
 		.leftJoin(d, sql`${d.organization_id} = ${ds.organization_id} AND ${d.name} = ${ds.domain}`)
 		.where(and(inScope(ds.organization_id, scope), gte(ds.day, from)))
 		.groupBy(sql`1`);
 	const by = new Map(rows.map((r) => [r.stream, r]));
-	const zero = { sent: 0, delivered: 0, bounced: 0, complained: 0, opened: 0, clicked: 0 };
+	const zero = { ...NO_EMAILS };
 	return (["transactional", "marketing"] as const).map((stream) => ({
 		stream,
 		...groupStats(by.get(stream) ?? zero),

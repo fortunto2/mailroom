@@ -25,6 +25,7 @@ import { api } from "./api";
 import { automationTemplates, ISSUES, issueDesign, productUpdate } from "./content";
 import { ORG } from "./ids";
 import { type Person, people } from "./people";
+import { purchases } from "./purchases";
 import { type Ctx, DAY, HOUR } from "./setup";
 import { random } from "./time";
 
@@ -119,6 +120,7 @@ export async function timeline(ctx: Ctx) {
 			name: "Trial onboarding",
 			status: "active",
 			trigger: { type: "segment.joined", segment_id: ids.trials },
+			goal_event: "plan.upgraded",
 			steps: [
 				{ type: "wait", days: 1 },
 				{ type: "send", template_id: ids["onboarding-tips"] },
@@ -228,6 +230,8 @@ export async function timeline(ctx: Ctx) {
 						await api(ctx.token, "POST", "/events", {
 							event: "plan.upgraded",
 							email: x.email,
+							value: 24,
+							currency: "USD",
 							data: { plan: "pro", seats: 3 },
 						});
 						await send({
@@ -705,10 +709,12 @@ export async function timeline(ctx: Ctx) {
 							...(ref ? { r: ref } : {}),
 							...(utm ? { s: utm } : {}),
 						});
+						// The link opens a page; its button subscribes.
 						await handleSubscribe(
-							new Request(
-								`https://mailroom.example.com/subscribe/confirm?t=${token}`,
-							),
+							new Request("https://mailroom.example.com/subscribe/confirm", {
+								method: "POST",
+								body: new URLSearchParams({ t: token }),
+							}),
 						);
 						subscribed.push(x);
 					});
@@ -821,6 +827,8 @@ export async function timeline(ctx: Ctx) {
 			new Date(ctx.now + 10 * DAY - 4 * DAY + 13 * HOUR - (ctx.now % DAY)).toISOString(),
 		);
 	});
+
+	purchases(ctx, { add, customers, founding });
 
 	await play(agenda, ctx);
 	return ids;

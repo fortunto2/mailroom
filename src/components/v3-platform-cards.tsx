@@ -1,14 +1,4 @@
-import {
-	Activity,
-	ArrowUpRight,
-	BookOpen,
-	Flame,
-	Globe,
-	MessageCircle,
-	Plus,
-	Trash2,
-	Wrench,
-} from "lucide-react";
+import { Activity, ArrowUpRight, Flame, MessageCircle, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
 import { CopyField } from "@/components/copy";
@@ -18,27 +8,15 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import {
-	Select,
-	SelectContent,
-	SelectItem,
-	SelectTrigger,
-	SelectValue,
-} from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import {
-	addKnowledgeSourceFn,
 	createStatusIncidentFn,
-	deleteAiActionFn,
-	deleteKnowledgeSourceFn,
 	deleteStatusComponentFn,
 	getStatusPageFn,
-	listAiAgentExtrasFn,
 	listOmnichannelFn,
 	postIncidentUpdateFn,
-	saveAiActionFn,
 	saveDomainWarmupFn,
 	savePublicPagesFn,
 	saveStatusComponentFn,
@@ -49,8 +27,9 @@ import { errorMessage } from "@/lib/errors";
 import { useMe } from "@/lib/me";
 
 type OmniData = Awaited<ReturnType<typeof listOmnichannelFn>>;
-type AiExtrasData = Awaited<ReturnType<typeof listAiAgentExtrasFn>>;
 type StatusData = Awaited<ReturnType<typeof getStatusPageFn>>;
+
+const Beta = () => <Badge variant="outline">Beta</Badge>;
 
 export function OmnichannelCard({ canEdit }: { canEdit: boolean }) {
 	const [data, setData] = useState<OmniData | null>(null);
@@ -84,13 +63,16 @@ export function OmnichannelCard({ canEdit }: { canEdit: boolean }) {
 				</CardTitle>
 				<CardDescription>
 					Route WhatsApp Business Cloud API and Telegram Bot messages straight into your
-					3-pane Shared Inbox and reply directly from Mailroom.
+					3-pane Shared Inbox and reply directly from Mailroom. Text only, and WhatsApp
+					delivers replies only within 24 hours of the customer's last message.
 				</CardDescription>
 			</CardHeader>
 			<CardContent className="space-y-6">
 				<div className="space-y-3 rounded-lg border border-border/70 p-4">
 					<div className="flex items-center justify-between">
-						<span className="text-sm font-medium">WhatsApp Business Cloud API</span>
+						<span className="flex flex-wrap items-center gap-2 text-sm font-medium">
+							WhatsApp Cloud API <Beta />
+						</span>
 						<Badge variant={data?.whatsapp.enabled ? "default" : "secondary"}>
 							{data?.whatsapp.enabled ? "Connected" : "Off"}
 						</Badge>
@@ -200,7 +182,9 @@ export function OmnichannelCard({ canEdit }: { canEdit: boolean }) {
 
 				<div className="space-y-3 rounded-lg border border-border/70 p-4">
 					<div className="flex items-center justify-between">
-						<span className="text-sm font-medium">Telegram Bot</span>
+						<span className="flex flex-wrap items-center gap-2 text-sm font-medium">
+							Telegram Bot <Beta />
+						</span>
 						<Badge variant={data?.telegram.enabled ? "default" : "secondary"}>
 							{data?.telegram.enabled ? "Connected" : "Off"}
 						</Badge>
@@ -289,264 +273,6 @@ export function OmnichannelCard({ canEdit }: { canEdit: boolean }) {
 	);
 }
 
-export function AiKnowledgeAndActionsCard({ canEdit }: { canEdit: boolean }) {
-	const [data, setData] = useState<AiExtrasData | null>(null);
-	const [kind, setKind] = useState<"url" | "sitemap" | "markdown">("url");
-	const [title, setTitle] = useState("");
-	const [url, setUrl] = useState("");
-	const [content, setContent] = useState("");
-	const [actName, setActName] = useState("");
-	const [actDesc, setActDesc] = useState("");
-	const [actUrl, setActUrl] = useState("");
-	const [busy, setBusy] = useState<string | null>(null);
-
-	const load = useCallback(async () => {
-		const res = await listAiAgentExtrasFn().catch(() => null);
-		if (res) setData(res);
-	}, []);
-
-	useEffect(() => {
-		void load();
-	}, [load]);
-
-	return (
-		<Card>
-			<CardHeader>
-				<CardTitle className="flex items-center gap-2">
-					<BookOpen className="size-4 text-muted-foreground" />
-					AI Agent Knowledge &amp; Custom Actions
-				</CardTitle>
-				<CardDescription>
-					Crawl your docs URL, sitemap.xml, or paste Markdown guides so AI Copilot &amp;
-					Auto-Responder answer with full context, plus attach safe HTTPS tools.
-				</CardDescription>
-			</CardHeader>
-			<CardContent className="space-y-6">
-				<div className="space-y-3">
-					<h4 className="text-sm font-medium">
-						Knowledge Sources ({data?.sources.length ?? 0})
-					</h4>
-					{data?.sources.map((s) => (
-						<div
-							key={s.id}
-							className="flex items-center justify-between gap-2 rounded-md border border-border/60 px-3 py-2 text-xs"
-						>
-							<div className="min-w-0 flex-1">
-								<div className="flex items-center gap-2 font-medium">
-									<Globe className="size-3.5 text-muted-foreground" />
-									<span className="truncate">{s.title}</span>
-									<Badge variant="secondary">{s.kind}</Badge>
-									<span className="text-muted-foreground">
-										{s.chunks_count} chunks
-									</span>
-								</div>
-								{s.url && (
-									<div className="truncate text-muted-foreground">{s.url}</div>
-								)}
-							</div>
-							{canEdit && (
-								<Button
-									type="button"
-									variant="ghost"
-									size="icon-sm"
-									aria-label={`Delete ${s.title}`}
-									onClick={async () => {
-										await deleteKnowledgeSourceFn({ data: { id: s.id } });
-										await load();
-									}}
-								>
-									<Trash2 className="size-3.5" />
-								</Button>
-							)}
-						</div>
-					))}
-					{canEdit && (
-						<form
-							className="grid gap-2.5 rounded-lg border border-border/60 bg-muted/20 p-3 sm:grid-cols-3"
-							onSubmit={async (e) => {
-								e.preventDefault();
-								setBusy("ks");
-								try {
-									await addKnowledgeSourceFn({
-										data: {
-											kind,
-											title: title.trim(),
-											...(kind !== "markdown" ? { url: url.trim() } : {}),
-											...(kind === "markdown" ? { content } : {}),
-										},
-									});
-									setTitle("");
-									setUrl("");
-									setContent("");
-									toast.success("Knowledge source indexed");
-									await load();
-								} catch (err) {
-									toast.error(await errorMessage(err));
-								} finally {
-									setBusy(null);
-								}
-							}}
-						>
-							<Select
-								value={kind}
-								onValueChange={(v) => setKind(v as "url" | "sitemap" | "markdown")}
-							>
-								<SelectTrigger>
-									<SelectValue />
-								</SelectTrigger>
-								<SelectContent>
-									<SelectItem value="url">Web Page URL</SelectItem>
-									<SelectItem value="sitemap">Sitemap XML</SelectItem>
-									<SelectItem value="markdown">Markdown / Text</SelectItem>
-								</SelectContent>
-							</Select>
-							<Input
-								required
-								placeholder="Title (e.g. API Docs)"
-								value={title}
-								onChange={(e) => setTitle(e.target.value)}
-							/>
-							{kind !== "markdown" ? (
-								<Input
-									required
-									placeholder={
-										kind === "sitemap"
-											? "https://docs.app.com/sitemap.xml"
-											: "https://docs.app.com/pricing"
-									}
-									value={url}
-									onChange={(e) => setUrl(e.target.value)}
-								/>
-							) : (
-								<div className="sm:col-span-3">
-									<Textarea
-										required
-										rows={3}
-										placeholder="Paste product docs, refund policy, or FAQs…"
-										value={content}
-										onChange={(e) => setContent(e.target.value)}
-									/>
-								</div>
-							)}
-							<div className="sm:col-span-3">
-								<Button
-									type="submit"
-									size="sm"
-									disabled={busy === "ks"}
-								>
-									{busy === "ks" ? (
-										<Spinner className="size-3.5" />
-									) : (
-										<Plus className="size-3.5" />
-									)}
-									Index knowledge source
-								</Button>
-							</div>
-						</form>
-					)}
-				</div>
-
-				<div className="space-y-3 border-t border-border/60 pt-4">
-					<h4 className="flex items-center gap-1.5 text-sm font-medium">
-						<Wrench className="size-3.5 text-muted-foreground" />
-						Custom AI HTTP Actions ({data?.actions.length ?? 0})
-					</h4>
-					{data?.actions.map((a) => (
-						<div
-							key={a.id}
-							className="flex items-center justify-between gap-2 rounded-md border border-border/60 px-3 py-2 text-xs"
-						>
-							<div className="min-w-0 flex-1">
-								<div className="font-mono font-medium">
-									{a.method} {a.name}
-								</div>
-								<div className="truncate text-muted-foreground">
-									{a.description} · {a.url}
-								</div>
-							</div>
-							{canEdit && (
-								<Button
-									type="button"
-									variant="ghost"
-									size="icon-sm"
-									aria-label={`Delete ${a.name}`}
-									onClick={async () => {
-										await deleteAiActionFn({ data: { id: a.id } });
-										await load();
-									}}
-								>
-									<Trash2 className="size-3.5" />
-								</Button>
-							)}
-						</div>
-					))}
-					{canEdit && (
-						<form
-							className="grid gap-2.5 rounded-lg border border-border/60 bg-muted/20 p-3 sm:grid-cols-3"
-							onSubmit={async (e) => {
-								e.preventDefault();
-								setBusy("act");
-								try {
-									await saveAiActionFn({
-										data: {
-											name: actName.trim(),
-											description: actDesc.trim(),
-											method: "GET",
-											url: actUrl.trim(),
-										},
-									});
-									setActName("");
-									setActDesc("");
-									setActUrl("");
-									toast.success("AI action saved");
-									await load();
-								} catch (err) {
-									toast.error(await errorMessage(err));
-								} finally {
-									setBusy(null);
-								}
-							}}
-						>
-							<Input
-								required
-								placeholder="lookup_order"
-								value={actName}
-								onChange={(e) => setActName(e.target.value)}
-							/>
-							<Input
-								required
-								placeholder="Look up order status by email"
-								value={actDesc}
-								onChange={(e) => setActDesc(e.target.value)}
-							/>
-							<Input
-								required
-								placeholder="https://api.app.com/orders?email={{email}}"
-								value={actUrl}
-								onChange={(e) => setActUrl(e.target.value)}
-							/>
-							<div className="sm:col-span-3">
-								<Button
-									type="submit"
-									size="sm"
-									disabled={busy === "act"}
-								>
-									{busy === "act" ? (
-										<Spinner className="size-3.5" />
-									) : (
-										<Plus className="size-3.5" />
-									)}
-									Add HTTP action
-								</Button>
-							</div>
-						</form>
-					)}
-				</div>
-			</CardContent>
-		</Card>
-	);
-}
-
 export function StatusPageAndPortalCard({ canEdit }: { canEdit: boolean }) {
 	const me = useMe();
 	const slug = me.active?.slug ?? "";
@@ -582,7 +308,9 @@ export function StatusPageAndPortalCard({ canEdit }: { canEdit: boolean }) {
 				<div className="grid gap-3 rounded-lg border border-border/70 p-3 sm:grid-cols-2">
 					<div className="flex items-center justify-between gap-3">
 						<div className="min-w-0">
-							<div className="text-xs font-medium">Public Status Page</div>
+							<div className="flex flex-wrap items-center gap-2 text-xs font-medium">
+								Public Status Page <Beta />
+							</div>
 							<div className="truncate text-[11px] text-muted-foreground">
 								/status/{slug || "<slug>"}
 							</div>
@@ -610,7 +338,9 @@ export function StatusPageAndPortalCard({ canEdit }: { canEdit: boolean }) {
 					</div>
 					<div className="flex items-center justify-between gap-3">
 						<div className="min-w-0">
-							<div className="text-xs font-medium">B2B Support Portal</div>
+							<div className="flex flex-wrap items-center gap-2 text-xs font-medium">
+								B2B Support Portal <Beta />
+							</div>
 							<div className="truncate text-[11px] text-muted-foreground">
 								/portal/{slug || "<slug>"}
 							</div>
@@ -649,7 +379,7 @@ export function StatusPageAndPortalCard({ canEdit }: { canEdit: boolean }) {
 								<a
 									href={`/status/${encodeURIComponent(slug)}`}
 									target="_blank"
-									rel="noreferrer"
+									rel="noopener noreferrer"
 								>
 									Public Status Page
 									<ArrowUpRight className="size-3.5" />
@@ -665,7 +395,7 @@ export function StatusPageAndPortalCard({ canEdit }: { canEdit: boolean }) {
 								<a
 									href={`/portal/${encodeURIComponent(slug)}`}
 									target="_blank"
-									rel="noreferrer"
+									rel="noopener noreferrer"
 								>
 									B2B Support Portal
 									<ArrowUpRight className="size-3.5" />

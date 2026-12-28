@@ -1,12 +1,14 @@
 import { and, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import { chunk, db, schema } from "./db";
+import { CLICKED_BY_PERSON, OPENED_BY_PERSON } from "./human";
 import { iso } from "./time";
 
 /**
  * Revenue and who earned it. An event with a value (POST /api/events with `value` and
  * `currency`, or data.value / data.revenue / data.total and data.currency) is a purchase. When it
  * comes in, the credit goes to the last thing that reached the person within CREDIT_DAYS: a
- * broadcast or automation email they opened or clicked, or a website chat they wrote in. The
+ * broadcast or automation email they opened or clicked (themselves, not a machine:
+ * src/server/human.ts), or a website chat they wrote in. The
  * credit is kept on the event, so the reports are plain sums: per broadcast, automation and
  * campaign (through its broadcasts), and the Revenue page in Insights.
  */
@@ -38,10 +40,12 @@ export function purchaseOf(v: {
 	};
 	const value = pick(v.value) ?? pick(d.value) ?? pick(d.revenue) ?? pick(d.total);
 	if (value === null) return null;
-	const c = [v.currency, d.currency].find((x) => typeof x === "string" && CURRENCY.test(x));
+	const c = [v.currency, d.currency]
+		.map((x) => (typeof x === "string" ? x.trim() : ""))
+		.find((x) => CURRENCY.test(x));
 	return {
 		value: Math.round(value * 100) / 100,
-		currency: typeof c === "string" ? c.toUpperCase() : null,
+		currency: c ? c.toUpperCase() : null,
 	};
 }
 
@@ -54,6 +58,9 @@ export async function creditFor(
 	const a = address.trim().toLowerCase();
 	const since = iso(now - CREDIT_DAYS * DAY);
 	const at = iso(now);
+	// A person's: a machine opens the last email sent, which would take every sale's credit.
+	const opened = sql.raw(OPENED_BY_PERSON);
+	const clicked = sql.raw(CLICKED_BY_PERSON);
 	const [email, chat] = await Promise.all([
 		db.get<{
 			id: string;
@@ -63,12 +70,16 @@ export async function creditFor(
 			touched: string;
 		}>(sql`SELECT id, broadcast_id, source,
 			(SELECT json_extract(j.value, '$.value') FROM json_each(emails.tags) AS j WHERE json_extract(j.value, '$.name') = 'automation') AS automation,
-			max(coalesce(clicked_at, ''), coalesce(opened_at, '')) AS touched
+			max(
+				CASE WHEN ${clicked} > ${since} AND ${clicked} <= ${at} THEN ${clicked} ELSE '' END,
+				CASE WHEN ${opened} > ${since} AND ${opened} <= ${at} THEN ${opened} ELSE '' END
+			) AS touched
 			FROM emails
 			WHERE organization_id = ${brand} AND recipient = ${a}
 				AND created_at > ${iso(now - 45 * DAY)}
 				AND source IN ('broadcast', 'automation')
-				AND ((clicked_at > ${since} AND clicked_at <= ${at}) OR (opened_at > ${since} AND opened_at <= ${at}))
+				AND (broadcast_id IS NOT NULL OR EXISTS (SELECT 1 FROM json_each(emails.tags) AS j WHERE json_extract(j.value, '$.name') = 'automation'))
+				AND ((${clicked} > ${since} AND ${clicked} <= ${at}) OR (${opened} > ${since} AND ${opened} <= ${at}))
 			ORDER BY touched DESC LIMIT 1`),
 		db.get<{ id: string; touched: string }>(sql`SELECT id, last_inbound_at AS touched
 			FROM conversations
@@ -114,20 +125,31 @@ const money = (rows: { currency: string | null; total: number; n: number }[]): M
 export async function revenueOf(
 	kind: "broadcast" | "automation" | "campaign",
 	id: string,
+	brands?: string[],
 ): Promise<Money[]> {
+	if (brands && !brands.length) return [];
+	const orgScope = brands ? inArray(e.organization_id, brands) : undefined;
 	const where =
 		kind === "campaign"
 			? and(
+					orgScope,
 					eq(e.credit_type, "broadcast"),
 					inArray(
 						e.credit_id,
 						db
 							.select({ id: schema.broadcasts.id })
 							.from(schema.broadcasts)
-							.where(eq(schema.broadcasts.campaign_id, id)),
+							.where(
+								and(
+									eq(schema.broadcasts.campaign_id, id),
+									brands
+										? inArray(schema.broadcasts.organization_id, brands)
+										: undefined,
+								),
+							),
 					),
 				)
-			: and(eq(e.credit_type, kind), eq(e.credit_id, id));
+			: and(orgScope, eq(e.credit_type, kind), eq(e.credit_id, id));
 	const rows = await db
 		.select({
 			currency: e.currency,
@@ -280,16 +302,27 @@ export async function revenueReport(brands: string[], days: number, now = Date.n
 				.map((l) => l.credit_id as string),
 		),
 	];
-	for (const part of chunk(missing)) {
+	const partSize = Math.max(1, 90 - brands.length);
+	for (const part of chunk(missing, partSize)) {
 		const [bs, as] = await Promise.all([
 			db
 				.select({ id: schema.broadcasts.id, name: schema.broadcasts.name })
 				.from(schema.broadcasts)
-				.where(inArray(schema.broadcasts.id, part)),
+				.where(
+					and(
+						inArray(schema.broadcasts.organization_id, brands),
+						inArray(schema.broadcasts.id, part),
+					),
+				),
 			db
 				.select({ id: schema.automations.id, name: schema.automations.name })
 				.from(schema.automations)
-				.where(inArray(schema.automations.id, part)),
+				.where(
+					and(
+						inArray(schema.automations.organization_id, brands),
+						inArray(schema.automations.id, part),
+					),
+				),
 		]);
 		for (const x of [...bs, ...as]) names.set(x.id, x.name);
 	}

@@ -1,10 +1,23 @@
-import { and, asc, desc, eq, gt, inArray, notExists, sql } from "drizzle-orm";
+import {
+	and,
+	asc,
+	desc,
+	eq,
+	getTableColumns,
+	gt,
+	inArray,
+	lt,
+	notExists,
+	or,
+	sql,
+} from "drizzle-orm";
 import { z } from "zod";
 import { parseDoc, renderEmail } from "../lib/email-doc";
+import { parseWhen, WHEN_HELP } from "../lib/schedule-time";
 import { fill, fillOnly, htmlToText } from "../lib/template-fill";
-import { fnv } from "../lib/utils";
 import { LOCAL, localSpan, validZone, zonedInstant } from "../lib/zoned";
 import { bareAddress } from "./aws/mime";
+import { htmlFor } from "./block-conditions";
 import {
 	ALL_BROADCASTS_GROUP,
 	type Contact,
@@ -14,18 +27,21 @@ import {
 	topicGroup,
 	topicOf,
 } from "./contacts";
-import { batch, db, raw, schema } from "./db";
+import { batch, chunk, db, raw, schema } from "./db";
+import { retrying } from "./db/retry";
 import { timezone } from "./env";
 import { ApiError, notFound, validation } from "./errors";
+import { HUMAN_COUNTS } from "./human";
 import { domainFor, orgContext } from "./org";
 import { publicUrl } from "./public-host";
 import type { StoredContent } from "./send";
-import { designFilled, getTemplate, htmlFor, variableValues } from "./templates";
+import { designFilled, getTemplate, variableValues } from "./templates";
 import { iso } from "./time";
 
 /**
  * Broadcasts, as Resend's: one email to a segment of a brand's contacts, now or at a time. Sending
- * turns it into one queued email per contact, CHUNK at a time (the cron goes on each minute), and
+ * turns it into one queued email per contact, CHUNK at a time (the cron queues as many chunks as fit
+ * in QUEUE_BUDGET_MS each minute), and
  * the Dispatcher sends them at the account's rate like any batch. Their content isn't stored per
  * email: it's the broadcast's, with each contact's {{{FIRST_NAME}}}, {{{contact.<key>}}}… filled
  * in when it goes. Left out: unsubscribed contacts, those out of the broadcast's topic and
@@ -33,9 +49,17 @@ import { iso } from "./time";
  */
 
 const CHUNK = 1000;
-/** A chunk's emails go in as one JSON parameter: D1 takes up to 2 MB. */
-const CHUNK_BYTES = 1_800_000;
+/**
+ * Emails a statement inserts: they travel as one JSON parameter, which D1 takes up to 2 MB of (an
+ * email is an address, a subject of up to 998 characters and a few short fields).
+ */
+const PER_INSERT = 250;
+const STATEMENT_BYTES = 1_800_000;
 const MAX_FILLED = 200_000;
+/** How long one cron run goes on queueing, well inside the minute until the next. */
+const QUEUE_BUDGET_MS = 20_000;
+/** Chunks a run queues at most: each is about five of the 1,000 D1 calls an invocation gets. */
+const MAX_CHUNKS = 50;
 
 export type Broadcast = typeof schema.broadcasts.$inferSelect;
 const b = schema.broadcasts;
@@ -83,6 +107,13 @@ export const broadcastInput = z.object({
 		.nullish(),
 	/** Send (or schedule) right away instead of keeping a draft. */
 	send: z.boolean().optional(),
+	if_updated_at: z
+		.string()
+		.max(40)
+		.nullish()
+		.describe(
+			"The `updated_at` you last read: if someone changed it since, it's refused with 409 `edit_conflict`.",
+		),
 });
 
 export const broadcastView = (x: Broadcast) => ({
@@ -145,6 +176,43 @@ export async function listBroadcasts(brands: string[], o: { limit?: number } = {
 		.where(inArray(b.organization_id, brands))
 		.orderBy(desc(b.created_at))
 		.limit(Math.min(o.limit ?? 100, 200));
+}
+
+/** One page of broadcasts, newest first, with id cursors (the API's list, as Resend's). */
+export async function pageBroadcasts(
+	brands: string[],
+	o: { limit?: number; after?: string | null; before?: string | null } = {},
+) {
+	const limit = Math.min(Math.max(o.limit ?? 100, 1), 200);
+	const back = !o.after && !!o.before;
+	const from = o.after ?? o.before;
+	const mine = inArray(b.organization_id, brands);
+	const cursor = from
+		? await db
+				.select({ at: b.created_at })
+				.from(b)
+				.where(and(eq(b.id, from), mine))
+				.get()
+		: null;
+	const past = back ? gt : lt;
+	const rows = await db
+		.select()
+		.from(b)
+		.where(
+			and(
+				mine,
+				cursor && from
+					? or(
+							past(b.created_at, cursor.at),
+							and(eq(b.created_at, cursor.at), past(b.id, from)),
+						)
+					: undefined,
+			),
+		)
+		.orderBy(...(back ? [asc(b.created_at), asc(b.id)] : [desc(b.created_at), desc(b.id)]))
+		.limit(limit + 1);
+	const data = rows.slice(0, limit);
+	return { data: back ? data.reverse() : data, has_more: rows.length > limit };
 }
 
 /** As a broadcast escapes each contact value for its HTML (tests send the same way). */
@@ -349,13 +417,22 @@ export async function updateBroadcast(
 		throw new ApiError(409, "not_draft", "Only a draft broadcast can be changed");
 	const v = broadcastInput.partial().parse(raw ?? {});
 	const fields = await fieldsOf(organizationId, brand, v);
-	// Only while it's still a draft: a send or schedule in between wins.
+	// Only while it's still a draft: a send or schedule in between wins. And only over the version
+	// the change was made on, when it says which.
+	const base = v.if_updated_at;
 	const [row] = await db
 		.update(b)
 		.set({ ...fields, updated_at: iso(now), ...(by ? { updated_by: by } : {}) })
-		.where(and(eq(b.id, id), eq(b.status, "draft")))
+		.where(and(eq(b.id, id), eq(b.status, "draft"), base ? eq(b.updated_at, base) : undefined))
 		.returning();
-	if (!row) throw new ApiError(409, "not_draft", "Only a draft broadcast can be changed");
+	if (!row) {
+		const is = await getBroadcast(brand, id);
+		if (base && is.status === "draft") {
+			const { sameOr } = await import("./edit-conflicts");
+			return sameOr(organizationId, { type: "broadcast", id }, is, fields);
+		}
+		throw new ApiError(409, "not_draft", "Only a draft broadcast can be changed");
+	}
 	const saved = row as Broadcast;
 	// An approval holds for what was approved: a change to what people get asks again.
 	const { contentHash } = await import("./reviews");
@@ -455,8 +532,9 @@ export async function sendBroadcast(
 		when = first;
 		if (when > now + 30 * 86_400_000) throw validation("local_time can be up to 30 days ahead");
 	} else if (at) {
-		when = Date.parse(at);
-		if (Number.isNaN(when)) throw validation("scheduled_at must be an ISO 8601 date");
+		const named = parseWhen(at, now);
+		if (named === null) throw validation(`scheduled_at must be ${WHEN_HELP}`);
+		when = named;
 		if (when > now + 30 * 86_400_000)
 			throw validation("scheduled_at can be up to 30 days ahead");
 	}
@@ -493,7 +571,7 @@ export async function sendBroadcast(
 export async function resendBroadcast(
 	brand: string,
 	id: string,
-	o: { subject?: string | null; name?: string | null } = {},
+	o: { subject?: string | null; name?: string | null; by?: string | null } = {},
 	now = Date.now(),
 ) {
 	const x = await getBroadcast(brand, id);
@@ -507,6 +585,15 @@ export async function resendBroadcast(
 		id: crypto.randomUUID(),
 		name: (o.name?.trim() || `${x.name} (to those who didn't open)`).slice(0, 200),
 		subject,
+		// A resend is a new send and must pass approval again when the organization requires it.
+		review: null,
+		review_requested_by: null,
+		review_requested_at: null,
+		reviewed_by: null,
+		reviewed_at: null,
+		review_hash: null,
+		created_by: o.by ?? null,
+		updated_by: o.by ?? null,
 		status: "draft",
 		planned_on: null,
 		scheduled_at: null,
@@ -572,10 +659,17 @@ export async function cancelBroadcast(brand: string, id: string, now = Date.now(
 /** A canceled (or deleted) broadcast's emails still waiting: canceled. */
 async function cancelQueued(id: string, now: number) {
 	const e = schema.emails;
-	await db
-		.update(e)
-		.set({ status: "canceled", send_at: null, last_event: "canceled", last_event_at: iso(now) })
-		.where(and(eq(e.broadcast_id, id), inArray(e.status, ["queued", "scheduled"])));
+	await retrying(() =>
+		db
+			.update(e)
+			.set({
+				status: "canceled",
+				send_at: null,
+				last_event: "canceled",
+				last_event_at: iso(now),
+			})
+			.where(and(eq(e.broadcast_id, id), inArray(e.status, ["queued", "scheduled"]))),
+	);
 }
 
 /** The next contacts it goes to, after `cursor` in id order. */
@@ -583,24 +677,35 @@ async function nextRecipients(x: Broadcast, limit: number) {
 	const cs = schema.contactSegments;
 	const ctp = schema.contactTopics;
 	const s = schema.suppressions;
+	const u = schema.unsubscribes;
+	const groups = x.topic_id
+		? [ALL_BROADCASTS_GROUP, topicGroup(x.topic_id)]
+		: [ALL_BROADCASTS_GROUP];
 	const where = [
+		eq(cs.segment_id, x.segment_id ?? ""),
 		eq(ct.organization_id, x.organization_id),
 		eq(ct.unsubscribed, false),
-		inArray(
-			ct.id,
-			db
-				.select({ id: cs.contact_id })
-				.from(cs)
-				.where(eq(cs.segment_id, x.segment_id ?? "")),
-		),
 		notExists(
 			db
 				.select({ a: s.address })
 				.from(s)
 				.where(and(eq(s.organization_id, x.organization_id), eq(s.address, ct.email))),
 		),
+		// Also honor unsubscribe rows recorded before the contact existed (or added via /unsubscribes).
+		notExists(
+			db
+				.select({ a: u.address })
+				.from(u)
+				.where(
+					and(
+						eq(u.organization_id, x.organization_id),
+						inArray(u.group, groups),
+						eq(u.address, ct.email),
+					),
+				),
+		),
 	];
-	if (x.cursor) where.push(gt(ct.id, x.cursor));
+	if (x.cursor) where.push(gt(cs.contact_id, x.cursor));
 	// Quiet mode, the frequency cap, and each person's own pace or pause (src/server/marketing-rules.ts).
 	const { broadcastHolds, marketingRules } = await import("./marketing-rules");
 	where.push(
@@ -608,17 +713,23 @@ async function nextRecipients(x: Broadcast, limit: number) {
 	);
 	if (x.campaign_id && x.campaign_dedupe)
 		where.push(
-			sql`NOT EXISTS (SELECT 1 FROM emails AS o JOIN broadcasts AS ob ON ob.id = o.broadcast_id WHERE ob.campaign_id = ${x.campaign_id} AND ob.id <> ${x.id} AND o.status NOT IN ('canceled', 'failed', 'suppressed') AND lower(json_extract(o."to", '$[0]')) = ${ct.email})`,
+			sql`NOT EXISTS (SELECT 1 FROM emails AS o JOIN broadcasts AS ob ON ob.id = o.broadcast_id WHERE ob.campaign_id = ${x.campaign_id} AND ob.id <> ${x.id} AND o.status NOT IN ('canceled', 'failed', 'suppressed') AND o.organization_id = ${x.organization_id} AND o.recipient = ${ct.email})`,
 		);
 	if (x.resend_of)
 		where.push(
-			sql`EXISTS (SELECT 1 FROM emails AS r WHERE r.broadcast_id = ${x.resend_of} AND r.sent_at IS NOT NULL AND r.opened_at IS NULL AND r.clicked_at IS NULL AND lower(json_extract(r."to", '$[0]')) = ${ct.email})`,
+			// No open of any kind: one only a machine opened may well have been read (Apple Mail).
+			sql`EXISTS (SELECT 1 FROM emails AS r WHERE +r.broadcast_id = ${x.resend_of} AND r.sent_at IS NOT NULL AND r.opened_at IS NULL AND r.clicked_at IS NULL AND r.organization_id = ${x.organization_id} AND r.recipient = ${ct.email})`,
 		);
 	if (x.topic_id) {
 		const topic = await db
 			.select()
 			.from(schema.topics)
-			.where(eq(schema.topics.id, x.topic_id))
+			.where(
+				and(
+					eq(schema.topics.id, x.topic_id),
+					eq(schema.topics.organization_id, x.organization_id),
+				),
+			)
 			.get();
 		const choice = (sub: "opt_in" | "opt_out") =>
 			db
@@ -637,134 +748,182 @@ async function nextRecipients(x: Broadcast, limit: number) {
 				: notExists(choice("opt_out")),
 		);
 	}
+	// The segment's members in id order, straight from its index, starting at the cursor: a page
+	// costs the same at the end of a long list as at its start (CROSS JOIN keeps SQLite to it).
 	return db
-		.select()
-		.from(ct)
-		.where(and(...where))
-		.orderBy(asc(ct.id))
+		.select(getTableColumns(ct))
+		.from(cs)
+		.crossJoin(ct)
+		.where(and(eq(ct.id, cs.contact_id), ...where))
+		.orderBy(asc(cs.contact_id))
 		.limit(limit);
 }
 
+type Advanced = { queued: number; next: Broadcast | null };
+
 /**
- * Queues the next chunk of a broadcast's emails: 0 when another run took it, or when it failed
- * (the broadcast keeps its place and why, and the cron tries again).
+ * Queues the next chunk of a broadcast's emails: how many, and the broadcast as it's left (null:
+ * nothing more to queue now). The emails go in and the cursor moves in one transaction, and only
+ * if the cursor is still where this chunk was read from. So two runs never queue the same
+ * contacts, and a Worker that dies at any point leaves the chunk either whole or not started.
  */
-async function advance(x: Broadcast, now: number) {
+async function advance(x: Broadcast, now: number): Promise<Advanced> {
 	try {
 		return await queueChunk(x, now);
 	} catch (error) {
+		// None of it went in and the cursor didn't move: the next run queues this same chunk.
 		console.error("broadcasts: queueing failed", x.id, error);
 		const why = `Queueing stopped: ${error instanceof Error ? error.message : error}`;
 		await db
 			.update(b)
 			.set({ error: why.slice(0, 500) })
 			.where(stillAt(x))
-			.catch((e) => console.error("broadcasts: failure not saved", x.id, e));
-		return 0;
+			.catch((e) => console.error("broadcasts: queueing error not recorded", x.id, e));
+		return { queued: 0, next: null };
 	}
 }
 
-/** The broadcast is still going out, and no run, reschedule or edit changed it since `x` was read. */
+/** The broadcast as it was read: nobody moved, canceled, rescheduled or edited it since. */
 const stillAt = (x: Broadcast) =>
 	and(
 		eq(b.id, x.id),
-		eq(b.updated_at, x.updated_at),
 		sql`${b.cursor} IS ${x.cursor}`,
+		eq(b.updated_at, x.updated_at),
 		inArray(b.status, ["scheduled", "sending"]),
+		sql`json_extract(${b.ab_test}, '$.winner') IS ${x.ab_test?.winner ?? null}`,
 	);
 
-/**
- * The emails, the cursor and the counts are one transaction, each written only if the broadcast
- * is still where it was read: a run that dies or loses the race leaves nothing behind.
- */
-async function queueChunk(x: Broadcast, now: number) {
+async function queueChunk(x: Broadcast, now: number): Promise<Advanced> {
 	// A live segment's members are worked out again as the broadcast starts going out. If that
 	// fails it waits for the next run: the members stored may no longer fit.
 	if (x.cursor === null && x.segment_id) {
 		const { freshSegment } = await import("./live-segments");
 		await freshSegment(x.organization_id, x.segment_id, 60_000, now);
 	}
-	const ab = x.ab_test;
-	const subjects = [x.subject, ...(ab?.subjects ?? [])];
 	const page = await nextRecipients(x, CHUNK);
+	const ab = x.ab_test;
 	// An A/B test goes first to its share of the segment; the rest wait for the winner.
 	const testing = !!ab && ab.winner === null;
 	const contacts = ab
 		? page.filter((c) => fnv(`${x.id}:${c.id}`) % 100 < ab.size === testing)
 		: page;
+	const last = page.at(-1)?.id ?? x.cursor;
+	const done = page.length < CHUNK;
+	const subjects = [x.subject, ...(ab?.subjects ?? [])];
+	// The test's emails carry their version; the rest all get the winner's subject.
+	const variants = contacts.map((c) =>
+		testing ? fnv(`${c.id}:${x.id}:v`) % subjects.length : null,
+	);
+	const values = await subjectsFor(
+		x,
+		contacts,
+		variants.map((v) => subjects[v ?? ab?.winner ?? 0] ?? x.subject),
+	);
 	const fallbackZone = timezone();
 	const sendAt = (c: Contact) => {
 		if (!x.local_time) return iso(now);
 		const at = zonedInstant(x.local_time, validZone(c.timezone) ? c.timezone : fallbackZone);
 		return iso(Number.isNaN(at) ? now : Math.max(now, at));
 	};
-	const props = subjects.some(hasVariables) ? await listProperties(x.organization_id) : [];
-	const rows: string[] = [];
-	let left = CHUNK_BYTES;
-	for (const c of contacts) {
-		// The test's emails carry their version; the rest all get the winner's subject.
-		const variant = testing ? fnv(`${c.id}:${x.id}:v`) % subjects.length : null;
-		const subject = subjects[variant ?? ab?.winner ?? 0] ?? x.subject;
-		const filled = hasVariables(subject)
-			? fill(subject, await contactValues(x.organization_id, c, props))
-			: subject;
-		const row = {
-			id: crypto.randomUUID(),
-			to: c.email,
-			recipient: c.email.toLowerCase(),
-			// A runaway value (imports take any length): no longer than a subject can be written.
-			subject: filled.length > MAX_FILLED ? filled.slice(0, 998) : filled,
-			send_at: sendAt(c),
-			variant,
-		};
-		const json = JSON.stringify(row);
-		left -= Buffer.byteLength(json) + 1;
-		if (rows.length && left < 0) break;
-		rows.push(json);
-	}
-	// Long subjects can fill a chunk early: the next run goes on after the last contact in it.
-	const full = rows.length < contacts.length;
-	const last = full ? contacts[rows.length - 1] : page.at(-1);
-	const done = !full && page.length < CHUNK;
 	const group = x.topic_id ? topicGroup(x.topic_id) : ALL_BROADCASTS_GROUP;
-	const results = await batch([
-		raw(INSERT_EMAILS, `[${rows.join()}]`, iso(now), group, x.id, x.cursor, x.updated_at),
+	const rows = contacts.map((c, i) =>
+		JSON.stringify([
+			crypto.randomUUID(),
+			c.email,
+			c.email.toLowerCase(),
+			values[i],
+			sendAt(c),
+			variants[i] ?? null,
+		]),
+	);
+	// The broadcast as this chunk was read (`stillAt`, for the raw statement).
+	const unmoved = `id = ? AND cursor IS ? AND updated_at = ? AND status IN ('scheduled', 'sending') AND json_extract(ab_test, '$.winner') IS ?`;
+	const asRead = [x.id, x.cursor, x.updated_at, ab?.winner ?? null];
+	const statements: Parameters<typeof batch>[0] = [];
+	for (const part of inStatements(rows))
+		statements.push(
+			raw(
+				`INSERT INTO emails (id, "to", recipient, subject, send_at, variant, organization_id, "from", reply_to, tags, status, source, created_at, unsubscribe_group, broadcast_id, template_id)
+				SELECT json_extract(r.value, '$[0]'), json_array(json_extract(r.value, '$[1]')), json_extract(r.value, '$[2]'), json_extract(r.value, '$[3]'), json_extract(r.value, '$[4]'), json_extract(r.value, '$[5]'), ?, ?, ?, ?, 'queued', 'broadcast', ?, ?, ?, ?
+				FROM json_each(?) AS r WHERE EXISTS (SELECT 1 FROM broadcasts WHERE ${unmoved})`,
+				x.organization_id,
+				x.from,
+				x.reply_to ? JSON.stringify(x.reply_to) : null,
+				JSON.stringify([{ name: "broadcast", value: x.id }]),
+				iso(now),
+				group,
+				x.id,
+				x.template_id,
+				`[${part.join()}]`,
+				...asRead,
+			),
+		);
+	const moved = {
+		cursor: last,
+		status: done ? (testing ? ("testing" as const) : ("sent" as const)) : ("sending" as const),
+		test_ends_at: done && testing && ab ? iso(now + ab.wait_minutes * 60_000) : x.test_ends_at,
+		started_at: x.started_at ?? iso(now),
+		completed_at: done && !testing ? iso(now) : null,
+		error: null,
+		updated_at: iso(now),
+	};
+	statements.push(
 		db
 			.update(b)
-			.set({
-				cursor: last?.id ?? x.cursor,
-				queued: sql`${b.queued} + ${rows.length}`,
-				status: done ? (testing ? "testing" : "sent") : "sending",
-				test_ends_at:
-					done && testing && ab ? iso(now + ab.wait_minutes * 60_000) : x.test_ends_at,
-				started_at: x.started_at ?? iso(now),
-				completed_at: done && !testing ? iso(now) : null,
-				error: null,
-				updated_at: iso(now),
-			})
+			.set({ ...moved, queued: sql`${b.queued} + ${rows.length}` })
 			.where(stillAt(x))
 			.returning({ id: b.id }),
-	]);
-	return results.at(-1)?.results.length ? rows.length : 0;
+	);
+	// Safe to try again after a dropped connection: if it did go in, the cursor has moved.
+	const results = await retrying(() => batch(statements));
+	if (!results.at(-1)?.results.length) return { queued: 0, next: null };
+	return { queued: rows.length, next: done ? null : { ...x, ...moved } };
 }
 
-/** A chunk's emails, from JSON, if the broadcast is still where its run read it (as `stillAt`). */
-const INSERT_EMAILS = `INSERT INTO emails (id, organization_id, "from", "to", recipient, reply_to, subject, tags, status,
-	source, send_at, created_at, unsubscribe_group, broadcast_id, template_id, variant)
-SELECT r.value ->> 'id', b.organization_id, b."from", json_array(r.value ->> 'to'), r.value ->> 'recipient', b.reply_to,
-	r.value ->> 'subject', json_array(json_object('name', 'broadcast', 'value', b.id)), 'queued',
-	'broadcast', r.value ->> 'send_at', ?2, ?3, b.id, b.template_id, r.value ->> 'variant'
-FROM broadcasts AS b, json_each(?1) AS r
-WHERE b.id = ?4 AND b.cursor IS ?5 AND b.updated_at = ?6 AND b.status IN ('scheduled', 'sending')`;
+/** Rows (as JSON) in the statements that insert them: PER_INSERT each, or as many as fit in one. */
+function inStatements(rows: string[]) {
+	const out: string[][] = [];
+	let bytes = 0;
+	for (const row of rows) {
+		const size = Buffer.byteLength(row) + 1;
+		const last = out.at(-1);
+		if (!last || last.length >= PER_INSERT || bytes + size > STATEMENT_BYTES) {
+			out.push([row]);
+			bytes = size;
+		} else {
+			last.push(row);
+			bytes += size;
+		}
+	}
+	return out;
+}
 
-const hasVariables = (subject: string) => /\{\{\{/.test(subject);
+/** Each contact's subject (theirs, of an A/B test's versions), with their values in. */
+async function subjectsFor(x: Broadcast, contacts: Contact[], subjects: string[]) {
+	if (!subjects.some((t) => /\{\{\{/.test(t))) return subjects;
+	const properties = await listProperties(x.organization_id);
+	const out: string[] = [];
+	for (const [i, c] of contacts.entries()) {
+		const values = await contactValues(x.organization_id, c, properties);
+		const subject = fill(subjects[i] ?? x.subject, values);
+		// A runaway value (imports take any length): no longer than a subject can be written.
+		out.push(subject.length > MAX_FILLED ? subject.slice(0, 998) : subject);
+	}
+	return out;
+}
+
+/** FNV-1a: a stable number for a string (who's in a test, and which version they get). */
+function fnv(s: string) {
+	let h = 0x811c9dc5;
+	for (let i = 0; i < s.length; i++) {
+		h ^= s.charCodeAt(i);
+		h = Math.imul(h, 0x01000193) >>> 0;
+	}
+	return h;
+}
 
 /** How each version of a broadcast's A/B test did. */
-export const variantStats = async (id: string) =>
-	(await testStats(id)).map(({ last_out, ...counts }) => counts);
-
-/** The same, with when its last email went out (ms): `now` while any still waits. */
-async function testStats(id: string, now = Date.now()) {
+export async function variantStats(id: string) {
 	const e = schema.emails;
 	const rows = await db
 		.select({
@@ -772,8 +931,8 @@ async function testStats(id: string, now = Date.now()) {
 			sent: sql<number>`SUM(CASE WHEN ${e.sent_at} IS NOT NULL THEN 1 ELSE 0 END)`,
 			opened: sql<number>`SUM(CASE WHEN ${e.opened_at} IS NOT NULL THEN 1 ELSE 0 END)`,
 			clicked: sql<number>`SUM(CASE WHEN ${e.clicked_at} IS NOT NULL THEN 1 ELSE 0 END)`,
+			...HUMAN_COUNTS,
 			total: sql<number>`COUNT(*)`,
-			last_out: sql<string>`COALESCE(MAX(CASE WHEN ${e.sent_at} IS NULL AND ${e.status} IN ('queued', 'scheduled', 'sending') THEN ${iso(now)} ELSE ${e.sent_at} END), '')`,
 		})
 		.from(e)
 		.where(and(eq(e.broadcast_id, id), sql`${e.variant} IS NOT NULL`))
@@ -784,12 +943,28 @@ async function testStats(id: string, now = Date.now()) {
 		sent: Number(r.sent),
 		opened: Number(r.opened),
 		clicked: Number(r.clicked),
-		last_out: r.last_out ? Date.parse(r.last_out) : 0,
+		human_opened: Number(r.human_opened),
+		human_clicked: Number(r.human_clicked),
 	}));
 }
 
 const NO_RESULT =
 	"The A/B test has no result: none of its emails went out. The rest weren't sent: see why, then send a copy";
+
+/** When a test's last email went out (ms): `now` while any still waits, 0 when none did. */
+async function lastOut(id: string, now: number) {
+	const e = schema.emails;
+	const row = await db
+		.select({
+			at: sql<
+				string | null
+			>`MAX(CASE WHEN ${e.sent_at} IS NULL AND ${e.status} IN ('queued', 'scheduled', 'sending') THEN ${iso(now)} ELSE ${e.sent_at} END)`,
+		})
+		.from(e)
+		.where(and(eq(e.broadcast_id, id), sql`${e.variant} IS NOT NULL`))
+		.get();
+	return row?.at ? Date.parse(row.at) : 0;
+}
 
 /** Tests that ran their time: the winner is picked (ties go to A) and the rest get it. */
 async function decideTests(now: number) {
@@ -801,16 +976,17 @@ async function decideTests(now: number) {
 	for (const x of due) {
 		const ab = x.ab_test;
 		if (!ab) continue;
-		const stats = await testStats(x.id, now);
 		// The wait counts from the test's last email out: a paused or warming-up domain holds them.
-		const ends = Math.max(0, ...stats.map((s) => s.last_out)) + ab.wait_minutes * 60_000;
-		// Only a version that went out can win.
+		const ends = (await lastOut(x.id, now)) + ab.wait_minutes * 60_000;
+		const stats = await variantStats(x.id);
+		// Only the emails each version sent count, and the test's own (not the rest's). By what
+		// people did: a version whose half landed on more scanners or Apple Mail would win otherwise.
 		const rate = (s: (typeof stats)[number]) =>
-			(ab.metric === "clicks" ? s.clicked : s.opened) / s.sent;
+			(ab.metric === "clicks" ? s.human_clicked : s.human_opened) / s.sent;
 		const [best] = stats
 			.filter((s) => s.sent)
 			.sort((p, q) => rate(q) - rate(p) || p.variant - q.variant);
-		// None did (or their rows are past retention): there's no result, and none will come, so
+		// None went out (or their rows are past retention): there's no result and none will come, so
 		// it stops instead of sending an arbitrary version. (Nobody in the test: the rest get A.)
 		const next =
 			!best && x.queued
@@ -820,18 +996,25 @@ async function decideTests(now: number) {
 						status: "sending" as const,
 						cursor: null,
 					};
-		await db
-			.update(b)
-			.set(ends > now ? { test_ends_at: iso(ends) } : { ...next, updated_at: iso(now) })
-			.where(and(eq(b.id, x.id), eq(b.status, "testing")));
+		await retrying(() =>
+			db
+				.update(b)
+				.set(ends > now ? { test_ends_at: iso(ends) } : { ...next, updated_at: iso(now) })
+				.where(and(eq(b.id, x.id), eq(b.status, "testing"))),
+		);
 	}
 }
 
 /**
- * The cron's turn (every minute) and a send's first: broadcasts due get their next chunk queued.
- * Returns how many emails were queued.
+ * The cron's turn (every minute) and a send's first: broadcasts due get their next chunks queued,
+ * one each in turn until none has more or the time is up (a send's first call, `only`, queues one
+ * and answers; the cron goes on). Returns how many emails were queued.
  */
-export async function runBroadcasts(now = Date.now(), only?: string) {
+export async function runBroadcasts(
+	now = Date.now(),
+	only?: string,
+	budgetMs = only ? 0 : QUEUE_BUDGET_MS,
+) {
 	await decideTests(now);
 	const due = await db
 		.select()
@@ -845,24 +1028,71 @@ export async function runBroadcasts(now = Date.now(), only?: string) {
 		)
 		.orderBy(asc(b.scheduled_at))
 		.limit(10);
-	let queued = 0;
-	for (const x of due) queued += await advance(x, now);
-	if (queued) {
+	const kick = async () => {
 		const { kickDispatcher } = await import("./dispatcher");
 		await kickDispatcher().catch((e) => console.error("broadcasts: kick failed", e));
+	};
+	const until = Date.now() + budgetMs;
+	let queued = 0;
+	let chunks = 0;
+	for (let turn: Broadcast[] = due, first = true; turn.length; first = false) {
+		const more: Broadcast[] = [];
+		for (const x of turn) {
+			// Every broadcast due gets one chunk a run, however long the others are.
+			if (!first && (chunks >= MAX_CHUNKS || Date.now() >= until)) break;
+			const r = await advance(x, now);
+			chunks++;
+			queued += r.queued;
+			if (r.next) more.push(r.next);
+		}
+		// The first emails go out while the rest are still being queued.
+		if (first && queued) await kick();
+		if (chunks >= MAX_CHUNKS || Date.now() >= until) break;
+		turn = more;
 	}
+	if (queued) await kick();
 	return queued;
 }
 
 /** Broadcasts and their brand's property list, kept for one Dispatcher run. */
 const cache = new Map<string, { at: number; value: Broadcast | null }>();
 
+/** Who a broadcast email goes to and their brand's properties, read before (null: no contact). */
+export interface Reader {
+	contact: Contact | null;
+	properties: Awaited<ReturnType<typeof listProperties>>;
+}
+
+/** The readers of several broadcast emails, by the email's id: two reads a brand. */
+export async function broadcastReaders(
+	emails: { id: string; organization_id: string; to: string[] }[],
+): Promise<Map<string, Reader>> {
+	const out = new Map<string, Reader>();
+	const address = (x: { to: string[] }) => bareAddress(x.to[0] ?? "").toLowerCase();
+	for (const brand of new Set(emails.map((x) => x.organization_id))) {
+		const mine = emails.filter((x) => x.organization_id === brand);
+		const found = new Map<string, Contact>();
+		const properties = await listProperties(brand);
+		for (const part of chunk([...new Set(mine.map(address))]))
+			for (const c of await db
+				.select()
+				.from(ct)
+				.where(and(eq(ct.organization_id, brand), inArray(ct.email, part))))
+				found.set(c.email, c);
+		for (const x of mine) out.set(x.id, { contact: found.get(address(x)) ?? null, properties });
+	}
+	return out;
+}
+
 /** A broadcast email's content, for the contact it goes to (null: not a broadcast email). */
-export async function broadcastContent(email: {
-	broadcast_id: string | null;
-	organization_id: string;
-	to: string[];
-}): Promise<StoredContent | null> {
+export async function broadcastContent(
+	email: {
+		broadcast_id: string | null;
+		organization_id: string;
+		to: string[];
+	},
+	reader?: Reader,
+): Promise<StoredContent | null> {
 	if (!email.broadcast_id) return null;
 	let hit = cache.get(email.broadcast_id);
 	if (!hit || hit.at < Date.now() - 30_000) {
@@ -875,15 +1105,17 @@ export async function broadcastContent(email: {
 	const x = hit.value;
 	if (!x) return null;
 	const address = bareAddress(email.to[0] ?? "").toLowerCase();
-	const contact = await db
-		.select()
-		.from(ct)
-		.where(and(eq(ct.organization_id, email.organization_id), eq(ct.email, address)))
-		.get();
+	const contact = reader
+		? reader.contact
+		: await db
+				.select()
+				.from(ct)
+				.where(and(eq(ct.organization_id, email.organization_id), eq(ct.email, address)))
+				.get();
 	const { broadcastValues } = await import("./newsletters");
 	const values = {
 		...(contact
-			? await contactValues(email.organization_id, contact)
+			? await contactValues(email.organization_id, contact, reader?.properties)
 			: {
 					FIRST_NAME: "",
 					LAST_NAME: "",
@@ -895,7 +1127,7 @@ export async function broadcastContent(email: {
 	const escaped = Object.fromEntries(
 		Object.entries(values).map(([k, v]) => [k, v == null ? v : escapeHtml(String(v))]),
 	);
-	const baseHtml = await htmlFor(x, address, values);
+	const baseHtml = await htmlFor(x, { values, contact, title: x.subject });
 	let html = baseHtml ? fill(baseHtml, escaped) : undefined;
 	if (html && x.campaign_id) {
 		const { tagLinks, utmOf } = await import("./campaigns");
@@ -923,12 +1155,51 @@ const STAT_KEYS = [
 	"delivered",
 	"opened",
 	"clicked",
+	"human_opened",
+	"human_clicked",
 	"bounced",
 	"complained",
 	"failed",
 	"suppressed",
 	"canceled",
 ] as const;
+
+/** How far back a broadcast's speed is measured. */
+const SPEED_MS = 60_000;
+
+/**
+ * What a broadcast still has to send and how fast it's going: `left` can go now, `later` waits (a
+ * domain warming up, a pause, another try) until `next` at the earliest, and `per_second` is what
+ * really went in the last minute (null: nothing did). Contacts not queued yet aren't in it.
+ */
+export async function broadcastProgress(id: string, now = Date.now()) {
+	const e = schema.emails;
+	const since = iso(now - SPEED_MS);
+	const waits = sql`${e.status} IN ('queued', 'scheduled') AND ${e.send_at} > ${iso(now)}`;
+	const r = await db
+		.select({
+			left: sql<number>`COALESCE(SUM(${e.status} IN ('queued', 'scheduled', 'sending') AND NOT (${waits})), 0)`,
+			later: sql<number>`COALESCE(SUM(${waits}), 0)`,
+			next: sql<string | null>`MIN(CASE WHEN ${waits} THEN ${e.send_at} END)`,
+			went: sql<number>`COALESCE(SUM(${e.sent_at} > ${since}), 0)`,
+			first: sql<string | null>`MIN(CASE WHEN ${e.sent_at} > ${since} THEN ${e.sent_at} END)`,
+		})
+		.from(e)
+		.where(eq(e.broadcast_id, id))
+		.get();
+	const went = Number(r?.went ?? 0);
+	// Over at least a second, so the first few don't look like thousands a second.
+	const span = r?.first ? Math.max(1000, now - Date.parse(r.first)) / 1000 : 0;
+	const perSecond = went > 1 ? went / span : null;
+	const left = Number(r?.left ?? 0);
+	return {
+		left,
+		later: Number(r?.later ?? 0),
+		next: r?.next ?? null,
+		per_second: perSecond && Math.round(perSecond * 10) / 10,
+		seconds_left: perSecond && left ? Math.ceil(left / perSecond) : null,
+	};
+}
 
 /** What happened to a broadcast's emails, counted. */
 export async function broadcastStats(id: string) {
@@ -941,6 +1212,7 @@ export async function broadcastStats(id: string) {
 			delivered: sql<number>`SUM(CASE WHEN ${e.delivered_at} IS NOT NULL THEN 1 ELSE 0 END)`,
 			opened: sql<number>`SUM(CASE WHEN ${e.opened_at} IS NOT NULL THEN 1 ELSE 0 END)`,
 			clicked: sql<number>`SUM(CASE WHEN ${e.clicked_at} IS NOT NULL THEN 1 ELSE 0 END)`,
+			...HUMAN_COUNTS,
 			bounced: sql<number>`SUM(CASE WHEN ${e.status} = 'bounced' THEN 1 ELSE 0 END)`,
 			complained: sql<number>`SUM(CASE WHEN ${e.complained_at} IS NOT NULL THEN 1 ELSE 0 END)`,
 			failed: sql<number>`SUM(CASE WHEN ${e.status} = 'failed' THEN 1 ELSE 0 END)`,

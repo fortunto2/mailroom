@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { maskDigits } from "../../lib/permissions";
 import { brandIds } from "../brands";
 import {
 	bulkUpdateConversations,
@@ -9,17 +10,19 @@ import {
 	getConversation,
 	getMessage,
 	listConversations,
+	listMessages,
 	markMessage,
 	mergeConversations,
 	saveDraft,
-	searchMessages,
 	sendReply,
 	startConversation,
 	unsendReply,
 	updateConversation,
 } from "../conversations";
 import type { InboxPermission } from "../db/schema";
+import { ApiError, validation } from "../errors";
 import { sender } from "../inbox-api";
+import { searchMessages } from "../inbox-search";
 import {
 	addNote,
 	assignees,
@@ -37,7 +40,9 @@ import {
 	inboxView,
 	listInboxes,
 	memberActor,
+	need,
 } from "../inboxes";
+import { assertNoCrlf, assertNoCrlfList } from "./kit";
 import type { Membership } from "./tools";
 
 /**
@@ -127,6 +132,9 @@ const keyed = (
 
 const str = (v: unknown) => (typeof v === "string" && v.trim() ? v : null);
 
+const SEARCH_SYNTAX =
+	'Words (each may be only a beginning; accents and case don\'t matter), "exact phrases", and operators: from:, to:, tag:, inbox:, is:open|snoozed|resolved|unread, assigned:me|nobody|<name>, after: and before: (2026-03-01, or 7d for a week ago), has:attachment.';
+
 export const INBOX_TOOLS: InboxTool[] = [
 	{
 		name: "list_inboxes",
@@ -165,7 +173,13 @@ export const INBOX_TOOLS: InboxTool[] = [
 				.enum(["due", "breached"])
 				.optional()
 				.describe("Only those with a reply or resolution due, or that missed one."),
-			search: z.string().optional().describe("In subjects and senders."),
+			search: z
+				.string()
+				.max(500)
+				.optional()
+				.describe(
+					`Words anyone wrote in it, its subject or its people; each result's \`match\` is the newest message with them. ${SEARCH_SYNTAX} An is: counts before \`status\`.`,
+				),
 			after: z.string().optional(),
 			limit: z.number().int().min(1).max(100).optional(),
 		},
@@ -216,13 +230,34 @@ export const INBOX_TOOLS: InboxTool[] = [
 			}),
 	},
 	{
-		name: "search_messages",
-		title: "Search messages",
+		name: "search_inbox",
+		title: "Search the inbox",
 		description:
-			"Received messages, newest first, across conversations: by words in from, to or subject, by sender, since a date, or only those with attachments. Each names its conversation.",
+			"Finds any word anyone wrote, newest first: in received emails, replies sent, chat lines and internal notes (if you may write those), in open and resolved conversations. Each result has the message's id and kind, who wrote it, the words around the match and its conversation (get_conversation reads it). `problems` says what in the query couldn't be used; `indexing` is a percentage while older messages are still being added to search, null when all are.",
+		input: {
+			query: z.string().max(500).describe(SEARCH_SYNTAX),
+			inbox: z.string().optional().describe("An inbox's id or address."),
+			after: z.string().optional().describe("The last id of the page before."),
+			limit: z.number().int().min(1).max(100).optional(),
+		},
+		needs: "read",
+		readOnly: true,
+		run: (a, actor) =>
+			searchMessages(actor, {
+				query: str(a.query) ?? "",
+				inbox: str(a.inbox),
+				after: str(a.after),
+				limit: (a.limit as number | undefined) ?? 20,
+			}),
+	},
+	{
+		name: "search_messages",
+		title: "List received messages",
+		description:
+			"Received messages, newest first, across conversations: by words in them, their subject or addresses, by sender, since a date, or only those with attachments. Each names its conversation. To find replies, chats and notes too, with the words around each match, use search_inbox.",
 		input: {
 			inbox: z.string().optional(),
-			query: z.string().optional(),
+			query: z.string().max(500).optional().describe(SEARCH_SYNTAX),
 			from: z.string().optional(),
 			since: z.string().optional().describe("ISO date or time."),
 			has_attachments: z.boolean().optional(),
@@ -232,7 +267,7 @@ export const INBOX_TOOLS: InboxTool[] = [
 		needs: "read",
 		readOnly: true,
 		run: (a, actor) =>
-			searchMessages(actor, {
+			listMessages(actor, {
 				inbox: str(a.inbox),
 				query: str(a.query),
 				from: str(a.from),
@@ -290,12 +325,16 @@ export const INBOX_TOOLS: InboxTool[] = [
 			text: replyFields.text.optional(),
 		},
 		needs: "draft",
-		run: (a, actor) =>
-			keyed(actor, a, "save_draft", () =>
+		run: (a, actor) => {
+			assertNoCrlf(a.subject, "subject");
+			assertNoCrlfList(a.to, "to");
+			assertNoCrlfList(a.cc, "cc");
+			return keyed(actor, a, "save_draft", () =>
 				saveDraft(actor, a.conversation_id as string, a, {
 					draftId: str(a.draft_id) ?? undefined,
 				}),
-			),
+			);
+		},
 	},
 	{
 		name: "delete_draft",
@@ -326,8 +365,11 @@ export const INBOX_TOOLS: InboxTool[] = [
 		},
 		needs: "send",
 		openWorld: true,
-		run: (a, actor) =>
-			keyed(actor, a, "send_reply", () =>
+		run: (a, actor) => {
+			assertNoCrlf(a.subject, "subject");
+			assertNoCrlfList(a.to, "to");
+			assertNoCrlfList(a.cc, "cc");
+			return keyed(actor, a, "send_reply", () =>
 				sendReply(
 					actor,
 					a.conversation_id as string,
@@ -338,7 +380,8 @@ export const INBOX_TOOLS: InboxTool[] = [
 					}),
 					{ draftId: str(a.draft_id) ?? undefined },
 				),
-			),
+			);
+		},
 	},
 	{
 		name: "unsend_reply",
@@ -429,6 +472,7 @@ export const INBOX_TOOLS: InboxTool[] = [
 		needs: "triage",
 		readOnly: true,
 		run: async (a, actor) => {
+			need(actor, "triage");
 			const { c } = await conversationFor(actor, a.conversation_id as string);
 			const { inboxOf } = await import("../inbox-workflow");
 			return (await assignees(actor.organizationId, await inboxOf(c.inbox_id))).map(
@@ -511,7 +555,50 @@ export const INBOX_TOOLS: InboxTool[] = [
 		},
 		needs: "send",
 		openWorld: true,
-		run: (a, actor) => startConversation(actor, a, sender({ source: "mcp" })),
+		run: async (a, actor) => {
+			need(actor, "send");
+			assertNoCrlf(a.from, "from");
+			assertNoCrlf(a.subject, "subject");
+			assertNoCrlfList(a.to, "to");
+			assertNoCrlfList(a.cc, "cc");
+			let payload = a;
+			if (actor.type === "agent") {
+				if (actor.sendScope !== "anyone") {
+					throw new ApiError(
+						403,
+						"missing_permission",
+						'This credential can only reply inside existing conversations (send_scope is "replies"): grant send_scope "anyone" on the inbox\'s page to start new conversations',
+					);
+				}
+				if (actor.inboxIds !== null) {
+					if (actor.inboxIds.length === 0) {
+						throw new ApiError(
+							403,
+							"missing_permission",
+							"This credential has no accessible inboxes",
+						);
+					}
+					const inboxRef = str(a.inbox);
+					if (!inboxRef) {
+						if (actor.inboxIds.length === 1) {
+							payload = { ...a, inbox: actor.inboxIds[0] };
+						} else {
+							throw validation(
+								"inbox: specify one of the inboxes this credential can use",
+							);
+						}
+					}
+				}
+			}
+			return startConversation(
+				actor,
+				payload,
+				sender({
+					source: actor.type === "agent" ? "agent" : "mcp",
+					apiKeyId: null,
+				}),
+			);
+		},
 	},
 	{
 		name: "bulk_update_conversations",
@@ -530,6 +617,7 @@ export const INBOX_TOOLS: InboxTool[] = [
 		},
 		needs: "triage",
 		run: (a, actor) => {
+			need(actor, "triage");
 			const { ids, ...patch } = a;
 			return bulkUpdateConversations(actor, ids as string[], patch);
 		},
@@ -561,9 +649,16 @@ export const INBOX_TOOLS: InboxTool[] = [
 		readOnly: true,
 		run: async (a, actor) => {
 			const inbox = await inboxFor(actor, a.inbox as string);
-			return (
+			const rows = (
 				await inboxActivity({ inboxId: inbox.id, limit: (a.limit as number) ?? 50 })
 			).map(activityView);
+			if (!actor.masked) return rows;
+			return rows.map((r) => {
+				if (!r.detail || typeof r.detail !== "object") return r;
+				const d = r.detail as Record<string, unknown>;
+				if (typeof d.subject !== "string") return r;
+				return { ...r, detail: { ...d, subject: maskDigits(d.subject) } };
+			});
 		},
 	},
 ];

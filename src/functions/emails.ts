@@ -2,17 +2,17 @@ import { createServerFn } from "@tanstack/react-start";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { EMAIL_FILTERS } from "@/lib/email-status";
-import { maskDigits } from "@/lib/roles";
+import { maskDigits, maskHeaders } from "@/lib/roles";
 import { viewScope } from "@/server/brands";
 import { db, schema } from "@/server/db";
 import { kickDispatcher, rateGate } from "@/server/dispatcher";
 import { ApiError } from "@/server/errors";
+import { personTimes } from "@/server/human";
 import { can, orgMiddleware } from "@/server/middleware";
 import {
 	dailyStats,
 	emailEvents,
 	getEmail,
-	inlineImagesOf,
 	inScope,
 	listEmails,
 	recentTags,
@@ -22,7 +22,14 @@ import {
 	summarizeEmails,
 } from "@/server/queries";
 import { requestOfEmail } from "@/server/request-logs";
-import { brandForSend, createEmails, parseSend, storedContent } from "@/server/send";
+import {
+	brandForSend,
+	createEmails,
+	inlineImagesOf,
+	parseSend,
+	storedContent,
+} from "@/server/send";
+import { setupStatus } from "@/server/setup-status";
 import { iso } from "@/server/time";
 
 const asResponse = (error: unknown): never => {
@@ -67,18 +74,16 @@ export const getOverview = createServerFn({ method: "GET" })
 	)
 	.handler(async ({ data, context }) => {
 		const { scope, brands } = await viewScope(context.organizationId, data.brand);
-		const own = typeof scope === "string" ? scope : context.organizationId;
 		const now = Date.now();
 		const domain = data.domain?.toLowerCase() || null;
-		const [stats, previous, week, sending, byBrand, byProvider, byDomain] = await Promise.all([
+		const [stats, previous, week, setup, byBrand, byProvider, byDomain] = await Promise.all([
 			dailyStats(scope, data.days, now, { domain }),
 			dailyStats(scope, data.days, now, { domain, offset: data.days }),
 			dailyStats(scope, 7, now, { domain }),
-			db
-				.select()
-				.from(schema.orgSending)
-				.where(eq(schema.orgSending.organization_id, own))
-				.get(),
+			setupStatus(context.organizationId, {
+				isAdmin: context.isAdmin,
+				can: (p) => context.access.can(p),
+			}),
 			typeof scope === "string" ? [] : statsByOrganization(data.days, now, scope),
 			statsByProvider(scope, data.days, now),
 			statsByDomain(scope, data.days, now),
@@ -98,7 +103,8 @@ export const getOverview = createServerFn({ method: "GET" })
 			previous: previous.totals,
 			previousSeries: previous.series,
 			week: { totals: week.totals, health: week.health },
-			sending: sending ?? null,
+			/** What's left before the organization's first delivered email. */
+			setup,
 			domains,
 			domain,
 			/** Gmail, Outlook, Yahoo, iCloud and the rest, busiest first. */
@@ -128,6 +134,16 @@ export const getOverview = createServerFn({ method: "GET" })
 				.sort((a, b) => b.sent - a.sent || a.name.localeCompare(b.name)),
 		};
 	});
+
+/** The setup checklist alone, asked again while something in it is on its way. */
+export const setupStatusFn = createServerFn({ method: "GET" })
+	.middleware([orgMiddleware])
+	.handler(({ context }) =>
+		setupStatus(context.organizationId, {
+			isAdmin: context.isAdmin,
+			can: (p) => context.access.can(p),
+		}),
+	);
 
 /** What the timeline reads from an event (SES puts strings, numbers and nested objects there). */
 // biome-ignore lint/suspicious/noExplicitAny: SES event payloads are arbitrary JSON
@@ -248,14 +264,21 @@ export const getEmailFn = createServerFn({ method: "GET" })
 					created_at: schema.receivedEmails.created_at,
 				})
 				.from(schema.receivedEmails)
-				.where(eq(schema.receivedEmails.answers_email_id, email.id))
+				.where(
+					and(
+						eq(schema.receivedEmails.answers_email_id, email.id),
+						inScope(schema.receivedEmails.organization_id, scope),
+					),
+				)
 				.limit(20),
 		]);
-		const { idempotency_key: _k, request_hash: _h, locked_until: _l, ...rest } = email;
+		const { idempotency_key: _k, request_hash: _h, locked_until: _l, ...row } = email;
+		const rest = { ...row, ...personTimes(email) };
 		// Viewer and Support see codes and card numbers as dots (in the HTML, only its text).
 		const dots = context.masked;
 		const html = stored?.content.html ?? null;
 		const text = stored?.content.text ?? null;
+		const headers = stored?.content.headers ?? null;
 		return {
 			email: dots ? { ...rest, subject: maskDigits(rest.subject) } : rest,
 			html:
@@ -263,7 +286,7 @@ export const getEmailFn = createServerFn({ method: "GET" })
 					? html.replace(/>([^<]+)</g, (_, t: string) => `>${maskDigits(t)}<`)
 					: html,
 			text: dots && text ? maskDigits(text) : text,
-			headers: stored?.content.headers ?? null,
+			headers: dots ? maskHeaders(headers) : headers,
 			attachments: stored?.attachments ?? [],
 			inline: await inlineImagesOf(email.organization_id, stored?.attachments ?? []),
 			/** The brand it's from, when the organization has several. */
@@ -281,6 +304,8 @@ export const getEmailFn = createServerFn({ method: "GET" })
 				at: e.at,
 				recipient: e.recipient,
 				data: e.data as EventData | null,
+				actor: e.actor,
+				actor_reason: e.actor_reason,
 			})),
 		};
 	});

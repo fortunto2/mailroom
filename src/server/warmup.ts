@@ -1,7 +1,8 @@
-import { and, eq, gte, isNotNull, or, sql } from "drizzle-orm";
+import { and, eq, gte, isNotNull, isNull, lt, type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
 import { brandIds } from "./brands";
 import { db, schema } from "./db";
+import { retrying } from "./db/retry";
 import type { DomainWarmupConfig } from "./db/schema";
 import { notFound } from "./errors";
 import { forgetOrg } from "./org";
@@ -48,13 +49,17 @@ export function warmupDayLimit(
 			? Math.max(0, Math.floor((todayUtc - startUtc) / 86_400_000))
 			: 0;
 	const day = elapsedDays + 1;
+	const dailyStart =
+		Number.isFinite(cfg.daily_start) && cfg.daily_start > 0 ? cfg.daily_start : 1;
+	const dailyMax =
+		Number.isFinite(cfg.daily_max) && cfg.daily_max >= dailyStart ? cfg.daily_max : dailyStart;
 	if (day >= cfg.ramp_days) {
-		return { day, limit: cfg.daily_max, completed: true };
+		return { day, limit: dailyMax, completed: true };
 	}
-	const ratio = cfg.daily_max / Math.max(cfg.daily_start, 1);
+	const ratio = dailyMax / dailyStart;
 	const progress = (day - 1) / Math.max(cfg.ramp_days - 1, 1);
-	const raw = cfg.daily_start * ratio ** progress;
-	const limit = Math.min(cfg.daily_max, Math.max(cfg.daily_start, Math.round(raw / 10) * 10));
+	const raw = dailyStart * ratio ** progress;
+	const limit = Math.min(dailyMax, Math.max(dailyStart, Math.round(raw / 10) * 10));
 	return { day, limit, completed: false };
 }
 
@@ -68,17 +73,73 @@ export function warmupSchedulePreview(cfg: DomainWarmupConfig) {
 	});
 }
 
-export type WarmupDailyCounts = { sent: number; bounced: number };
+/** `going`: claimed and on their way, not in `sent` yet. They take the day's room too. */
+export type WarmupDailyCounts = { sent: number; bounced: number; going?: number };
 
-/** Count emails actually sent today (by `sent_at`) for an exact sender domain. */
+/** Count emails actually sent today (by `sent_at`) for a sender domain (including its subdomains). */
 export async function countDomainSentToday(
 	organizationId: string,
 	domainName: string,
 	now = Date.now(),
 ): Promise<WarmupDailyCounts> {
-	const [dayStart] = dayRange(dayOf(now));
-	const dom = domainName.trim().toLowerCase();
-	const row = await db
+	const row = await sentTodayQuery(organizationId, domainName, now).get();
+	return { sent: Number(row?.sent ?? 0), bounced: Number(row?.bounced ?? 0) };
+}
+
+/**
+ * The same with the emails on their way (claimed, not `except`), read at one moment: an email
+ * being recorded as sent is counted once, never missed.
+ */
+export async function countDomainToday(
+	organizationId: string,
+	domainName: string,
+	now: number,
+	except: string[],
+): Promise<Required<WarmupDailyCounts>> {
+	const e = schema.emails;
+	const [sent, going] = await retrying(() =>
+		db.batch([
+			sentTodayQuery(organizationId, domainName, now),
+			db
+				.select({ n: sql<number>`count(*)` })
+				.from(e)
+				.where(
+					and(
+						// Written out so SQLite reads the small index of claims under way.
+						sql`${e.status} = 'sending'`,
+						eq(e.organization_id, organizationId),
+						isNull(e.sent_at),
+						fromDomain(domainName),
+						sql`${e.id} NOT IN (SELECT value FROM json_each(${JSON.stringify(except)}))`,
+					),
+				),
+		]),
+	);
+	return {
+		sent: Number(sent[0]?.sent ?? 0),
+		bounced: Number(sent[0]?.bounced ?? 0),
+		going: Number(going[0]?.n ?? 0),
+	};
+}
+
+/**
+ * Sent from the domain or a subdomain of it, unless that subdomain is a sending domain of its own
+ * (the one `domainFor` picks). By suffix, not LIKE: D1 refuses patterns over 50 bytes.
+ */
+const fromDomain = (domainName: string) => {
+	const sender = sql`rtrim(trim(lower(${schema.emails.from})), '> ')`;
+	const under = (name: SQL) =>
+		sql`substr(${sender}, -length(${name}) - 1) IN ('@' || ${name}, '.' || ${name})`;
+	const dom = sql`${domainName.trim().toLowerCase()}`;
+	return and(
+		under(dom),
+		sql`NOT EXISTS (SELECT 1 FROM domains own WHERE own.organization_id = ${schema.emails.organization_id} AND own.sending = 1 AND length(own.name) > length(${dom}) AND ${under(sql`own.name`)})`,
+	);
+};
+
+function sentTodayQuery(organizationId: string, domainName: string, now: number) {
+	const [dayStart, dayEnd] = dayRange(dayOf(now));
+	return db
 		.select({
 			sent: sql<number>`count(*)`,
 			bounced: sql<number>`sum(CASE WHEN ${schema.emails.status} = 'bounced' THEN 1 ELSE 0 END)`,
@@ -89,14 +150,10 @@ export async function countDomainSentToday(
 				eq(schema.emails.organization_id, organizationId),
 				isNotNull(schema.emails.sent_at),
 				gte(schema.emails.sent_at, dayStart),
-				or(
-					sql`lower(${schema.emails.from}) LIKE ${`%@${dom}`}`,
-					sql`lower(${schema.emails.from}) LIKE ${`%@${dom}>`}`,
-				),
+				lt(schema.emails.sent_at, dayEnd),
+				fromDomain(domainName),
 			),
-		)
-		.get();
-	return { sent: Number(row?.sent ?? 0), bounced: Number(row?.bounced ?? 0) };
+		);
 }
 
 /** Check if a domain can send another email right now under its warm-up schedule. */
@@ -128,8 +185,11 @@ export async function checkDomainWarmup(
 			reason: null,
 		};
 	}
-	const { sent: sentToday, bounced: bouncedToday } =
-		counts ?? (await countDomainSentToday(organizationId, domainName, now));
+	const {
+		sent: sentToday,
+		bounced: bouncedToday,
+		going = 0,
+	} = counts ?? (await countDomainSentToday(organizationId, domainName, now));
 	const ceiling = cfg.pause_bounce_rate ?? 0.03;
 	if (sentToday >= 20 && bouncedToday / sentToday > ceiling) {
 		return {
@@ -141,7 +201,7 @@ export async function checkDomainWarmup(
 			reason: `Warm-up paused: today's bounce rate (${Math.round((bouncedToday / sentToday) * 100)}%) exceeded ${Math.round(ceiling * 100)}%`,
 		};
 	}
-	if (sentToday >= limit) {
+	if (sentToday + going >= limit) {
 		return {
 			allowed: false,
 			limited: true,

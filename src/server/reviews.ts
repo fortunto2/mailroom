@@ -1,5 +1,6 @@
 import { waitUntil } from "cloudflare:workers";
 import { and, eq, sql } from "drizzle-orm";
+import { hasBlockConditions, parseDoc } from "../lib/email-doc";
 import type { Access } from "../lib/permissions";
 import { membersWith } from "./access";
 import { logActivity } from "./activity";
@@ -38,6 +39,8 @@ export async function contentHash(x: Broadcast) {
 		x.html,
 		x.text,
 		x.ab_test?.subjects ?? null,
+		// The HTML has every block: who sees which is only in the design.
+		...(hasBlockConditions(parseDoc(x.design)) ? [x.design] : []),
 	]);
 	const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
 	return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join("");

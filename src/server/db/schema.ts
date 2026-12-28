@@ -11,8 +11,10 @@ import {
 } from "drizzle-orm/sqlite-core";
 import type { BrandKit } from "../../lib/brand-kit";
 import type { Block, EmailDoc } from "../../lib/email-doc";
+import type { Actor, ActorReason } from "../../lib/human";
 import type { FileStorage } from "../chat-storage";
 import type { SegmentRules } from "../live-segments";
+import type { SkipReason } from "../webhook-stale";
 import { organization, user } from "./auth-schema";
 
 export * from "./auth-schema";
@@ -130,6 +132,8 @@ export const orgSending = sqliteTable("org_sending", {
 	/** "you" (the organization paused it) | "mailroom" (only the deployment's admins lift it). */
 	paused_by: text("paused_by"),
 	paused_reason: text("paused_reason"),
+	/** When the first real email was found delivered: the setup checklist is over for good. */
+	first_delivered_at: text("first_delivered_at"),
 	updated_at: text("updated_at").notNull(),
 });
 
@@ -170,6 +174,9 @@ export const domains = sqliteTable(
 		/** For an identity SES already had: its brand proved the domain with the _mailroom TXT
 		 * record (src/server/provision.ts), or it was verified before that check existed. */
 		owner_proven: integer("owner_proven", { mode: "boolean" }).notNull().default(false),
+		/** It has an SES identity. false: its brand sends through Resend or Postmark with no AWS
+		 * set up, and only the _mailroom TXT record proves the domain (src/server/provision.ts). */
+		in_ses: integer("in_ses", { mode: "boolean" }).notNull().default(true),
 		created_at: text("created_at").notNull(),
 		checked_at: text("checked_at"),
 		/** The brand logo inboxes show beside its emails (BIMI), as SVG Tiny PS; served at
@@ -262,6 +269,8 @@ export const apiKeys = sqliteTable(
 		permission: text("permission").notNull().default("full"),
 		/** A sending key may be held to one domain. */
 		domain_id: text("domain_id"),
+		/** A test key (mr_test_…): what it sends never leaves Mailroom (src/server/test-mode.ts). */
+		test: integer("test", { mode: "boolean" }).notNull().default(false),
 		created_by: text("created_by"),
 		created_at: text("created_at").notNull(),
 		last_used_at: text("last_used_at"),
@@ -326,8 +335,17 @@ export const emails = sqliteTable(
 		bounced_at: text("bounced_at"),
 		bounce_type: text("bounce_type"),
 		complained_at: text("complained_at"),
+		/** Every open and click, whoever made them, and how many a machine did (src/server/human.ts). */
 		open_count: integer("open_count").notNull().default(0),
 		click_count: integer("click_count").notNull().default(0),
+		auto_open_count: integer("auto_open_count").notNull().default(0),
+		auto_click_count: integer("auto_click_count").notNull().default(0),
+		/**
+		 * The first open and click not known to be a machine's. Read them through openedByPerson and
+		 * clickedByPerson (src/server/human.ts): on emails from before the split they're empty.
+		 */
+		human_opened_at: text("human_opened_at"),
+		human_clicked_at: text("human_clicked_at"),
 		/**
 		 * The app's unsubscribe group (one of its customers, a list…): the email carries a
 		 * one-click unsubscribe link, and whoever left the group isn't sent to (unsubscribes).
@@ -339,6 +357,9 @@ export const emails = sqliteTable(
 		broadcast_id: text("broadcast_id"),
 		/** In a broadcast's A/B test: which version it got (0 is A). */
 		variant: integer("variant"),
+		/** The automation it's from, and the step (its id) that sent it. */
+		automation_id: text("automation_id"),
+		automation_step: text("automation_step"),
 	},
 	(t) => [
 		index("emails_org_created_idx").on(t.organization_id, t.created_at),
@@ -346,9 +367,36 @@ export const emails = sqliteTable(
 		uniqueIndex("emails_idempotency_uidx").on(t.organization_id, t.idempotency_key),
 		// The dispatcher's queue: only waiting emails are in this index.
 		index("emails_queue_idx").on(t.send_at).where(sql`status IN ('queued', 'scheduled')`),
+		// Its two lanes: everything but broadcasts, then broadcasts (dispatcher.ts, claimQuery).
+		index("emails_lane_idx")
+			.on(sql`(broadcast_id IS NOT NULL)`, t.send_at)
+			.where(sql`status IN ('queued', 'scheduled')`),
+		// The same lanes of each brand: claims by sending account (dispatcher.ts, claimQuery).
+		index("emails_brand_lane_idx")
+			.on(t.organization_id, sql`(broadcast_id IS NOT NULL)`, t.send_at)
+			.where(sql`status IN ('queued', 'scheduled')`),
+		// Claims under way, by when they run out.
+		index("emails_sending_idx").on(t.locked_until).where(sql`status = 'sending'`),
 		index("emails_broadcast_idx").on(t.broadcast_id).where(sql`broadcast_id IS NOT NULL`),
 		index("emails_recipient_idx").on(t.organization_id, t.recipient, t.created_at),
 		index("emails_org_sent_idx").on(t.organization_id, t.sent_at),
+		// An automation's numbers per step, read from the index alone (automation-stats.ts).
+		index("emails_automation_idx")
+			.on(
+				t.automation_id,
+				t.automation_step,
+				t.created_at,
+				t.status,
+				t.sent_at,
+				t.delivered_at,
+				t.opened_at,
+				t.clicked_at,
+				t.human_opened_at,
+				t.human_clicked_at,
+				t.auto_open_count,
+				t.auto_click_count,
+			)
+			.where(sql`automation_id IS NOT NULL`),
 	],
 );
 
@@ -559,6 +607,8 @@ export const conversations = sqliteTable(
 		/** Chat only: who the visitor is in the website's own accounts, when the site signed it
 		 * (identity verification, src/server/chat-identity.ts); with the site's signed details. */
 		visitor_user_id: text("visitor_user_id"),
+		/** The site signed visitor_email too (a token may leave it out, and then it was typed). */
+		visitor_email_verified: integer("visitor_email_verified", { mode: "boolean" }),
 		visitor_attributes: text("visitor_attributes", { mode: "json" }).$type<
 			Record<string, string | number | boolean>
 		>(),
@@ -711,8 +761,15 @@ export const chatMessages = sqliteTable(
 		 * visitor was emailed it (they had left). */
 		notified_at: text("notified_at"),
 		created_at: text("created_at").notNull(),
+		/** A team's line on WhatsApp or Telegram: "sending" | "sent" | "failed" (chat-delivery.ts);
+		 * why it failed; since when; and the message's id there. null on the other channels. */
+		delivery: text("delivery"),
+		delivery_error: text("delivery_error"),
+		delivery_at: text("delivery_at"),
+		external_id: text("external_id"),
 	},
 	(t) => [
+		index("chat_messages_external_idx").on(t.external_id).where(sql`external_id IS NOT NULL`),
 		index("chat_messages_conversation_idx").on(t.conversation_id, t.created_at),
 		uniqueIndex("chat_messages_client_uidx").on(t.conversation_id, t.client_id),
 		index("chat_messages_pending_idx").on(t.notified_at, t.author, t.created_at),
@@ -869,6 +926,32 @@ export const conversationNotes = sqliteTable(
 	(t) => [index("conversation_notes_conversation_idx").on(t.conversation_id, t.created_at)],
 );
 
+/**
+ * Search inside messages (src/server/message-index.ts): one row for each message that can be
+ * found. `id` is its row in the FTS5 table `message_search` too, and grows with the message's time.
+ * No foreign keys: a row whose message is gone is how its words are found and removed.
+ */
+export const messageIndex = sqliteTable(
+	"message_index",
+	{
+		id: integer("id").primaryKey(),
+		/** The received email's, reply's, chat line's or note's id. */
+		ref: text("ref").notNull(),
+		conversation_id: text("conversation_id").notNull(),
+		kind: text("kind").$type<"email" | "reply" | "chat" | "note">().notNull(),
+	},
+	(t) => [
+		uniqueIndex("message_index_ref_uidx").on(t.ref),
+		index("message_index_conversation_idx").on(t.conversation_id),
+	],
+);
+
+/** What a received email says (its body is in R2), for the words search shows around a match. */
+export const messageTexts = sqliteTable("message_texts", {
+	id: integer("id").primaryKey(),
+	text: text("text").notNull(),
+});
+
 /** A reusable answer (a macro): text with variables, and what using it also does. */
 export const savedReplies = sqliteTable(
 	"saved_replies",
@@ -1023,6 +1106,9 @@ export const emailEvents = sqliteTable(
 		at: text("at").notNull(),
 		recipient: text("recipient"),
 		data: text("data", { mode: "json" }).$type<Record<string, unknown>>(),
+		/** Opens and clicks: who made it, and what says so (src/lib/human.ts). Null before the split. */
+		actor: text("actor").$type<Actor>(),
+		actor_reason: text("actor_reason").$type<ActorReason>(),
 	},
 	(t) => [index("email_events_email_idx").on(t.email_id, t.at)],
 );
@@ -1081,6 +1167,10 @@ export const webhooks = sqliteTable(
 		down_since: text("down_since"),
 		/** Only this agent inbox's events (inbox.*); null: the whole organization's. */
 		inbox_id: text("inbox_id").references(() => inboxes.id, { onDelete: "cascade" }),
+		/** Retries of inbox.message.received that no longer matter are skipped (webhook-stale.ts). */
+		skip_stale_retries: integer("skip_stale_retries", { mode: "boolean" })
+			.notNull()
+			.default(false),
 	},
 	(t) => [index("webhooks_org_idx").on(t.organization_id)],
 );
@@ -1096,7 +1186,7 @@ export const webhookDeliveries = sqliteTable(
 		email_id: text("email_id"),
 		event_type: text("event_type").notNull(),
 		payload: text("payload").notNull(),
-		/** "pending" | "delivered" | "failed" (gave up). */
+		/** "pending" | "delivered" | "failed" (gave up) | "skipped" (a retry that no longer mattered). */
 		status: text("status").notNull().default("pending"),
 		attempts: integer("attempts").notNull().default(0),
 		next_attempt_at: text("next_attempt_at"),
@@ -1104,6 +1194,8 @@ export const webhookDeliveries = sqliteTable(
 		response_body: text("response_body"),
 		created_at: text("created_at").notNull(),
 		delivered_at: text("delivered_at"),
+		/** Why it was skipped: "replied" | "resolved" | "newer_message" (webhook-stale.ts). */
+		skip_reason: text("skip_reason").$type<SkipReason>(),
 	},
 	(t) => [
 		index("webhook_deliveries_hook_idx").on(t.webhook_id, t.created_at),
@@ -1152,6 +1244,9 @@ export const dailyStats = sqliteTable(
 		complained: integer("complained").notNull().default(0),
 		opened: integer("opened").notNull().default(0),
 		clicked: integer("clicked").notNull().default(0),
+		/** What to take off opened and clicked for the people's (can go below 0: src/server/human.ts). */
+		auto_opened: integer("auto_opened").notNull().default(0),
+		auto_clicked: integer("auto_clicked").notNull().default(0),
 		failed: integer("failed").notNull().default(0),
 		delayed: integer("delayed").notNull().default(0),
 		/** Never sent: every recipient was on the suppression list, unsubscribed or blocked. */
@@ -1174,6 +1269,9 @@ export const domainStats = sqliteTable(
 		complained: integer("complained").notNull().default(0),
 		opened: integer("opened").notNull().default(0),
 		clicked: integer("clicked").notNull().default(0),
+		/** What to take off opened and clicked for the people's (can go below 0: src/server/human.ts). */
+		auto_opened: integer("auto_opened").notNull().default(0),
+		auto_clicked: integer("auto_clicked").notNull().default(0),
 		failed: integer("failed").notNull().default(0),
 		delayed: integer("delayed").notNull().default(0),
 		suppressed: integer("suppressed").notNull().default(0),
@@ -1194,6 +1292,7 @@ export const providerStats = sqliteTable(
 		bounced: integer("bounced").notNull().default(0),
 		complained: integer("complained").notNull().default(0),
 		opened: integer("opened").notNull().default(0),
+		auto_opened: integer("auto_opened").notNull().default(0),
 	},
 	(t) => [primaryKey({ columns: [t.organization_id, t.day, t.provider] })],
 );
@@ -1427,6 +1526,9 @@ export const contacts = sqliteTable(
 		paused_until: text("paused_until"),
 		/** Optional B2B Company / Account link (src/server/companies.ts). */
 		company_id: text("company_id"),
+		/** The company whose tickets they may read in the customer portal, because a teammate
+		 * included them (never set from their email domain); null: only their own tickets. */
+		portal_company_id: text("portal_company_id"),
 		created_at: text("created_at").notNull(),
 		updated_at: text("updated_at").notNull(),
 	},
@@ -1434,6 +1536,9 @@ export const contacts = sqliteTable(
 		uniqueIndex("contacts_email_uidx").on(t.organization_id, t.email),
 		index("contacts_org_created_idx").on(t.organization_id, t.created_at),
 		index("contacts_company_idx").on(t.company_id),
+		index("contacts_portal_company_idx")
+			.on(t.portal_company_id)
+			.where(sql`portal_company_id IS NOT NULL`),
 		uniqueIndex("contacts_referral_uidx")
 			.on(t.referral_code)
 			.where(sql`referral_code IS NOT NULL`),
@@ -1872,8 +1977,12 @@ export type AutomationTrigger =
 	/** The contact rated a conversation, at most (or at least) so many stars. */
 	| { type: "conversation.rated"; op: "at_most" | "at_least"; rating: number };
 
-/** One step of an automation, done in order for each contact. */
-export type AutomationStep =
+/**
+ * One step of an automation, done in order for each contact. `id` stays the step's own when others
+ * are added or moved, so its numbers follow it (src/lib/automation-steps.ts).
+ */
+export type AutomationStep = { id?: string } & AutomationStepDo;
+type AutomationStepDo =
 	| { type: "wait"; minutes: number }
 	| {
 			type: "send";
@@ -1945,6 +2054,15 @@ export type AutomationStep =
 	/** Adds to (or takes from) a number property: a score. */
 	| { type: "score"; key: string; add: number };
 
+/** An automation being changed. Its parts have their kind, but may miss what's still to be filled in. */
+export type AutomationDraft = {
+	name: string;
+	trigger: AutomationTrigger;
+	steps: AutomationStep[];
+	reentry: boolean;
+	goal_event: string | null;
+};
+
 /**
  * Automations, like Resend's: a trigger (a contact added, a segment joined, or an event an app
  * sends to POST /events) and steps (wait, send a template, a condition). Each contact it starts for
@@ -1963,6 +2081,14 @@ export const automations = sqliteTable(
 		reentry: integer("reentry", { mode: "boolean" }).notNull().default(false),
 		/** Its goal: when the contact does this event, their run ends as having reached it. */
 		goal_event: text("goal_event"),
+		/**
+		 * Changes nobody published yet, as the page's form sends them (they may be half written):
+		 * what runs is `trigger` and `steps` until someone publishes these.
+		 */
+		draft: text("draft", { mode: "json" }).$type<AutomationDraft>(),
+		draft_at: text("draft_at"),
+		/** Since when its steps are counted, for one that ran before they were; null: always. */
+		counted_since: text("counted_since"),
 		created_at: text("created_at").notNull(),
 		updated_at: text("updated_at").notNull(),
 	},
@@ -2012,7 +2138,95 @@ export const automationRuns = sqliteTable(
 		index("automation_runs_waiting_idx")
 			.on(t.contact_id, t.waiting_for)
 			.where(sql`waiting_for IS NOT NULL`),
+		index("automation_runs_status_idx").on(t.automation_id, t.status, t.created_at),
+		index("automation_runs_started_idx").on(t.automation_id, t.created_at),
+		index("automation_runs_goal_idx")
+			.on(t.automation_id, t.created_at)
+			.where(sql`converted_at IS NOT NULL`),
 	],
+);
+
+/** How a contact left a step. */
+export const VISIT_OUTCOMES = [
+	/** Went on to the next step (a branching one's "yes" side). */
+	"on",
+	/** Took a branching step's "no" steps. */
+	"no",
+	/** Reached the automation's goal while there. */
+	"goal",
+	"unsubscribed",
+	"failed",
+	/** A branching step without "no" steps didn't hold: the run ended. */
+	"exited",
+	/** Stopped by hand. */
+	"canceled",
+	/** The contact was deleted. */
+	"deleted",
+] as const;
+export type VisitOutcome = (typeof VISIT_OUTCOMES)[number];
+
+/**
+ * Each step a run reached, in order (src/server/automation-visits.ts). A run under way has one row
+ * without left_at: the step it's at. WITHOUT ROWID, so a run's rows sit together.
+ */
+export const automationVisits = sqliteTable(
+	"automation_visits",
+	{
+		run_id: text("run_id")
+			.notNull()
+			.references(() => automationRuns.id, { onDelete: "cascade" }),
+		seq: integer("seq").notNull(),
+		automation_id: text("automation_id").notNull(),
+		step_id: text("step_id").notNull(),
+		/** Kept for a step that's since been removed. */
+		step_type: text("step_type").$type<AutomationStep["type"]>().notNull(),
+		/** The day (in TIMEZONE) of entered_at: where it's counted. */
+		day: text("day").notNull(),
+		entered_at: text("entered_at").notNull(),
+		left_at: text("left_at"),
+		outcome: text("outcome").$type<VisitOutcome>(),
+		/** The email it sent; none when quiet mode or a pause skipped it. */
+		email_id: text("email_id"),
+	},
+	(t) => [
+		primaryKey({ columns: [t.run_id, t.seq] }),
+		index("automation_visits_step_idx").on(
+			t.automation_id,
+			t.step_id,
+			t.entered_at,
+			t.run_id,
+			t.outcome,
+		),
+		index("automation_visits_email_idx").on(t.email_id).where(sql`email_id IS NOT NULL`),
+	],
+);
+
+/**
+ * automation_visits counted, by the day each contact reached the step: what the canvas shows, so it
+ * reads a row a day however many runs there are. step_id "" is the automation itself: who started
+ * that day (`entered`) and how their run ended. Written in the same batch as the visits.
+ */
+export const automationStepDays = sqliteTable(
+	"automation_step_days",
+	{
+		automation_id: text("automation_id")
+			.notNull()
+			.references(() => automations.id, { onDelete: "cascade" }),
+		step_id: text("step_id").notNull(),
+		day: text("day").notNull(),
+		entered: integer("entered").notNull().default(0),
+		went_on: integer("went_on").notNull().default(0),
+		went_no: integer("went_no").notNull().default(0),
+		/** Of those who went on: no email was sent (quiet mode, or they paused email). */
+		skipped: integer("skipped").notNull().default(0),
+		goal: integer("goal").notNull().default(0),
+		unsubscribed: integer("unsubscribed").notNull().default(0),
+		failed: integer("failed").notNull().default(0),
+		exited: integer("exited").notNull().default(0),
+		canceled: integer("canceled").notNull().default(0),
+		deleted: integer("deleted").notNull().default(0),
+	},
+	(t) => [primaryKey({ columns: [t.automation_id, t.step_id, t.day] })],
 );
 
 /**
@@ -2532,7 +2746,7 @@ export const orgAiSettings = sqliteTable("org_ai_settings", {
 		.references(() => organization.id, { onDelete: "cascade" }),
 	/** "anthropic" | "openai" | "compatible" */
 	provider: text("provider").notNull().default("anthropic"),
-	model: text("model").notNull().default("claude-sonnet-4-5"),
+	model: text("model").notNull().default("claude-sonnet-5-6"),
 	/** Optional base URL for OpenAI-compatible providers (OpenRouter, Workers AI, Ollama…). */
 	base_url: text("base_url"),
 	/** AES-GCM encrypted API key (derived from BETTER_AUTH_SECRET). */
@@ -2543,6 +2757,17 @@ export const orgAiSettings = sqliteTable("org_ai_settings", {
 	/** "off" | "draft" (auto-draft for approval) | "reply" (auto-reply when confident, else hand off) */
 	auto_mode: text("auto_mode").notNull().default("off"),
 	system_prompt: text("system_prompt"),
+	/** "clear" | "friendly" | "formal"; null: clear. */
+	tone: text("tone"),
+	/** The organization's own words for when a person takes over. */
+	handover_rules: text("handover_rules"),
+	/** What the customer is told when a person will answer; null: nothing. */
+	handover_message: text("handover_message"),
+	/** US dollars per million tokens, for a model Mailroom doesn't know the price of. */
+	price_input: real("price_input"),
+	price_output: real("price_output"),
+	/** The model that refused tools: it's asked without them from then on. */
+	no_tools_model: text("no_tools_model"),
 	updated_by: text("updated_by"),
 	updated_at: text("updated_at").notNull(),
 });
@@ -2655,6 +2880,9 @@ export const companies = sqliteTable(
 		website: text("website"),
 		notes: text("notes"),
 		properties: text("properties", { mode: "json" }).$type<Record<string, string | number>>(),
+		/** A teammate let its people read each other's tickets in the customer portal
+		 * (contacts.portal_company_id says which people). */
+		portal_sharing: integer("portal_sharing", { mode: "boolean" }).notNull().default(false),
 		created_at: text("created_at").notNull(),
 		updated_at: text("updated_at").notNull(),
 	},
@@ -2758,6 +2986,11 @@ export const brandTransports = sqliteTable("brand_transports", {
 	api_key_encrypted: text("api_key_encrypted"),
 	api_key_hint: text("api_key_hint"),
 	enabled: integer("enabled", { mode: "boolean" }).notNull().default(false),
+	/** What proves a webhook is the provider's: Resend's signing secret, or Postmark's password. */
+	webhook_secret_encrypted: text("webhook_secret_encrypted"),
+	/** Why the account refuses to send (a bad key, its quota); null once a send works. */
+	error: text("error"),
+	error_at: text("error_at"),
 	updated_by: text("updated_by"),
 	updated_at: text("updated_at").notNull(),
 });
@@ -2846,10 +3079,146 @@ export const aiActions = sqliteTable(
 		headers_encrypted: text("headers_encrypted"),
 		body_template: text("body_template"),
 		enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
+		/** A POST changes something: the agent runs it on its own only with this. */
+		run_alone: integer("run_alone", { mode: "boolean" }).notNull().default(false),
+		/** What it answers is public: it may run for a customer who isn't verified. */
+		public_data: integer("public_data", { mode: "boolean" }).notNull().default(false),
 		created_at: text("created_at").notNull(),
 		updated_at: text("updated_at").notNull(),
 	},
 	(t) => [index("ai_actions_org_idx").on(t.organization_id)],
+);
+
+/**
+ * What the AI agent searches (src/server/ai-search.ts): help articles, knowledge sources and saved
+ * replies in pieces. Its words are in the FTS5 table ai_chunks_fts, under the same rowid.
+ */
+export const aiChunks = sqliteTable(
+	"ai_chunks",
+	{
+		id: integer("id").primaryKey({ autoIncrement: true }),
+		/** The brand's id (articles, saved replies) or the organization's (knowledge sources). */
+		organization_id: orgId(),
+		/** "article" | "source" | "saved" */
+		kind: text("kind").notNull(),
+		ref_id: text("ref_id").notNull(),
+		/** Its updated_at when it was indexed: another one, and it's indexed again. */
+		version: text("version").notNull(),
+		position: integer("position").notNull(),
+		locale: text("locale"),
+		title: text("title").notNull(),
+		/** The heading the piece is under. */
+		heading: text("heading"),
+		/** A knowledge source's page. */
+		url: text("url"),
+		body: text("body").notNull(),
+	},
+	(t) => [index("ai_chunks_ref_idx").on(t.organization_id, t.kind, t.ref_id, t.version)],
+);
+
+/** A test of the AI agent on past conversations (src/server/ai-tests.ts): nothing is sent. */
+export const aiTests = sqliteTable(
+	"ai_tests",
+	{
+		id: text("id").primaryKey(),
+		/** The organization's id. */
+		organization_id: orgId(),
+		/** The test whose conversations it runs again. */
+		rerun_of: text("rerun_of"),
+		/** "running" | "done" | "stopped" */
+		status: text("status").notNull(),
+		stopped_why: text("stopped_why"),
+		provider: text("provider").notNull(),
+		model: text("model").notNull(),
+		/** US dollars per million tokens. */
+		price_input: real("price_input").notNull(),
+		price_output: real("price_output").notNull(),
+		limit_usd: real("limit_usd").notNull(),
+		estimate_usd: real("estimate_usd").notNull(),
+		created_by: text("created_by"),
+		created_at: text("created_at").notNull(),
+		updated_at: text("updated_at").notNull(),
+	},
+	(t) => [index("ai_tests_org_idx").on(t.organization_id, t.created_at)],
+);
+
+export type AiRunSource = {
+	/** What the model calls it: A1 (something it read), R1 (an action's result), C1 (the customer). */
+	id: string;
+	kind: "article" | "source" | "saved" | "action" | "customer";
+	ref: string | null;
+	title: string;
+	url: string | null;
+	/** Anyone can open its link, so the customer may see it. */
+	public: boolean;
+	/** The answer rests on it; otherwise the agent only read it. */
+	cited: boolean;
+};
+export type AiRunStep = {
+	tool: string;
+	/** What it asked for, in a few words. */
+	input: string;
+	ok: boolean;
+	/** What came back, shortened. */
+	result: string;
+};
+
+/** What the AI agent did with one customer message, for real or in a test. */
+export const aiRuns = sqliteTable(
+	"ai_runs",
+	{
+		id: text("id").primaryKey(),
+		/** The brand's id. */
+		organization_id: orgId(),
+		conversation_id: text("conversation_id")
+			.notNull()
+			.references(() => conversations.id, { onDelete: "cascade" }),
+		/** The customer's message it answers (a received email's id or a chat line's). */
+		message_id: text("message_id"),
+		/** null: it was for real. */
+		test_id: text("test_id").references(() => aiTests.id, { onDelete: "cascade" }),
+		position: integer("position").notNull().default(0),
+		/** "queued" | "running" | "done" */
+		status: text("status").notNull(),
+		claimed_at: text("claimed_at"),
+		/** "answered" | "drafted" | "handed_over" | "nothing" */
+		outcome: text("outcome"),
+		/** Why a person got it: see HandoverCause in src/server/ai-agent.ts. */
+		cause: text("cause"),
+		reason: text("reason"),
+		question: text("question"),
+		/** A test's: what the person answered back then. */
+		person_answer: text("person_answer"),
+		reply: text("reply"),
+		/** The reply, draft, chat line or note it left. */
+		item_id: text("item_id"),
+		/** The customer was told a person will answer. */
+		told_customer: integer("told_customer", { mode: "boolean" }).notNull().default(false),
+		sources: text("sources", { mode: "json" }).$type<AiRunSource[]>(),
+		steps: text("steps", { mode: "json" }).$type<AiRunStep[]>(),
+		model: text("model"),
+		input_tokens: integer("input_tokens").notNull().default(0),
+		output_tokens: integer("output_tokens").notNull().default(0),
+		cost_usd: real("cost_usd"),
+		ms: integer("ms"),
+		/** "good" | "bad" */
+		mark: text("mark"),
+		mark_note: text("mark_note"),
+		marked_by: text("marked_by"),
+		/** The question nothing answered, in one line; and when someone took care of it. */
+		gap: text("gap"),
+		gap_closed_at: text("gap_closed_at"),
+		created_at: text("created_at").notNull(),
+		updated_at: text("updated_at").notNull(),
+	},
+	(t) => [
+		index("ai_runs_conversation_idx").on(t.conversation_id, t.created_at),
+		index("ai_runs_test_idx").on(t.test_id, t.position).where(sql`test_id IS NOT NULL`),
+		index("ai_runs_told_idx").on(t.organization_id, t.created_at).where(sql`told_customer = 1`),
+		index("ai_runs_gap_idx")
+			.on(t.organization_id, t.created_at)
+			.where(sql`gap IS NOT NULL AND gap_closed_at IS NULL`),
+	],
 );
 
 /** Public Status Page components (API, Dashboard, Webhooks, etc.). */
@@ -2925,9 +3294,154 @@ export const portalTokens = sqliteTable(
 		/** "login" (single-use email link) | "session" (HttpOnly browser cookie). */
 		kind: text("kind").notNull().default("login"),
 		email: text("email").notNull(),
+		/** No longer read: what a session may see is looked up on every request. */
 		company_id: text("company_id"),
 		expires_at: text("expires_at").notNull(),
 		created_at: text("created_at").notNull(),
 	},
-	(t) => [index("portal_tokens_org_email_idx").on(t.organization_id, t.email)],
+	(t) => [
+		index("portal_tokens_org_email_idx").on(t.organization_id, t.email),
+		index("portal_tokens_expires_idx").on(t.expires_at),
+	],
 );
+
+/** Webhook events already taken, each once (src/server/webhook-receipts.ts). */
+export const webhookReceipts = sqliteTable(
+	"webhook_receipts",
+	{
+		/** "<source>:<the provider's id of the event>". */
+		key: text("key").primaryKey(),
+		claimed_at: text("claimed_at").notNull(),
+		/** null: being handled. */
+		done_at: text("done_at"),
+	},
+	(t) => [index("webhook_receipts_claimed_idx").on(t.claimed_at)],
+);
+
+/** The Slack thread about a conversation (src/server/issue-links.ts): replies in it go there. */
+export const slackThreads = sqliteTable(
+	"slack_threads",
+	{
+		/** The organization's id (not a brand's). */
+		organization_id: orgId(),
+		channel: text("channel").notNull(),
+		/** Slack's ts of the thread's first message. */
+		thread_ts: text("thread_ts").notNull(),
+		conversation_id: text("conversation_id")
+			.notNull()
+			.references(() => conversations.id, { onDelete: "cascade" }),
+		created_at: text("created_at").notNull(),
+	},
+	(t) => [
+		primaryKey({ columns: [t.organization_id, t.channel, t.thread_ts] }),
+		index("slack_threads_conversation_idx").on(t.conversation_id),
+	],
+);
+
+const billingConnectorId = () =>
+	text("connector_id")
+		.notNull()
+		.references(() => billingConnectors.id, { onDelete: "cascade" });
+
+/** The email behind a billing provider's customer id (src/server/billing-connectors.ts). */
+export const billingCustomers = sqliteTable(
+	"billing_customers",
+	{
+		connector_id: billingConnectorId(),
+		customer_id: text("customer_id").notNull(),
+		email: text("email").notNull(),
+		name: text("name"),
+		/** The email's domain when it's a company's; null for Gmail and the like. */
+		domain: text("domain"),
+		/** When the provider made the event this came from: older ones don't replace it. */
+		event_at: text("event_at").notNull(),
+	},
+	(t) => [
+		primaryKey({ columns: [t.connector_id, t.customer_id] }),
+		index("billing_customers_domain_idx").on(t.domain),
+	],
+);
+
+/** Each subscription as its last event had it. */
+export const billingSubscriptions = sqliteTable(
+	"billing_subscriptions",
+	{
+		connector_id: billingConnectorId(),
+		subscription_id: text("subscription_id").notNull(),
+		customer_id: text("customer_id").notNull(),
+		/** The provider's own word: active, trialing, past_due, canceled… */
+		status: text("status").notNull(),
+		plan: text("plan"),
+		/** Per month, in the currency's main unit; null when the event doesn't say. */
+		mrr: real("mrr"),
+		currency: text("currency"),
+		event_at: text("event_at").notNull(),
+	},
+	(t) => [
+		primaryKey({ columns: [t.connector_id, t.subscription_id] }),
+		index("billing_subscriptions_customer_idx").on(t.connector_id, t.customer_id),
+	],
+);
+
+/** Billing events waiting for their customer's email. */
+export const billingPending = sqliteTable(
+	"billing_pending",
+	{
+		id: text("id").primaryKey(),
+		connector_id: billingConnectorId(),
+		customer_id: text("customer_id").notNull(),
+		/** What recordEvent takes, without the email. */
+		event: text("event", { mode: "json" })
+			.$type<{ event: string; data: Record<string, unknown> }>()
+			.notNull(),
+		created_at: text("created_at").notNull(),
+	},
+	(t) => [
+		index("billing_pending_customer_idx").on(t.connector_id, t.customer_id),
+		index("billing_pending_created_idx").on(t.created_at),
+	],
+);
+
+/** What test API keys "sent" (src/server/test-mode.ts): never in `emails`, so nothing counts it. */
+export const testEmails = sqliteTable(
+	"test_emails",
+	{
+		id: text("id").primaryKey(),
+		organization_id: orgId(),
+		api_key_id: text("api_key_id"),
+		from: text("from").notNull(),
+		to: text("to", { mode: "json" }).$type<string[]>().notNull(),
+		cc: text("cc", { mode: "json" }).$type<string[]>(),
+		bcc: text("bcc", { mode: "json" }).$type<string[]>(),
+		reply_to: text("reply_to", { mode: "json" }).$type<string[]>(),
+		subject: text("subject").notNull(),
+		/** Its html, text and headers, compressed as email_bodies' are. */
+		content: blob("content", { mode: "buffer" }).notNull(),
+		tags: text("tags", { mode: "json" }).$type<{ name: string; value: string }[]>(),
+		unsubscribe_group: text("unsubscribe_group"),
+		status: text("status").$type<EmailStatus>().notNull(),
+		last_event: text("last_event"),
+		error: text("error"),
+		/** Its suppressed@ test addresses, and why. */
+		dropped: text("dropped", { mode: "json" }).$type<Record<string, string>>(),
+		events: text("events", { mode: "json" }).$type<TestEmailEvent[]>(),
+		/** When it's due: now, or its scheduled_at. */
+		send_at: text("send_at"),
+		idempotency_key: text("idempotency_key"),
+		request_hash: text("request_hash"),
+		created_at: text("created_at").notNull(),
+	},
+	(t) => [
+		index("test_emails_org_idx").on(t.organization_id, t.created_at),
+		index("test_emails_created_idx").on(t.created_at),
+		index("test_emails_due_idx").on(t.send_at).where(sql`status IN ('queued', 'scheduled')`),
+		uniqueIndex("test_emails_idempotency_uidx").on(t.organization_id, t.idempotency_key),
+	],
+);
+
+export interface TestEmailEvent {
+	type: string;
+	at: string;
+	recipient: string | null;
+	data: Record<string, unknown> | null;
+}

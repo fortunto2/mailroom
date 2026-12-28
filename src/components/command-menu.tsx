@@ -15,6 +15,7 @@ import {
 	Monitor,
 	Moon,
 	Newspaper,
+	PanelLeft,
 	Search,
 	Sun,
 	UserSearch,
@@ -23,6 +24,7 @@ import {
 } from "lucide-react";
 import { Dialog as DialogPrimitive } from "radix-ui";
 import { createContext, type ReactNode, useContext, useEffect, useState } from "react";
+import { Snippet } from "@/components/inbox/found";
 import { OrgAvatar } from "@/components/org-avatar";
 import { OPEN_SWITCHER } from "@/components/org-switcher";
 import { useTheme } from "@/components/theme-provider";
@@ -30,6 +32,7 @@ import { Kbd } from "@/components/ui/kbd";
 import { Spinner } from "@/components/ui/spinner";
 import { searchEverythingFn } from "@/functions/search";
 import type { Me } from "@/lib/me";
+import { DEEPER, type NavItem } from "@/lib/nav";
 
 type Hit = Awaited<ReturnType<typeof searchEverythingFn>>["hits"][number];
 
@@ -47,6 +50,8 @@ const KIND: Record<Hit["kind"], { label: string; icon: LucideIcon }> = {
 	article: { label: "Help articles", icon: LifeBuoy },
 	domain: { label: "Domains", icon: Globe },
 };
+
+const nameOf = (from: string) => from.replace(/\s*<[^>]*>$/, "").replace(/^"|"$/g, "") || from;
 
 /** A hit's value for the menu: always matches what was typed, so the menu never hides it. */
 const hitValue = (h: Hit, q: string) => `${h.kind} ${h.id} ${h.title} ${h.detail ?? ""} ${q}`;
@@ -78,19 +83,10 @@ function useSearch(q: string, open: boolean) {
 	return state;
 }
 
-export type NavItem = {
-	to: string;
-	label: string;
-	icon: LucideIcon;
-	key?: string;
-	/** Other paths that belong to it (an inbox's workflow page belongs to Agent inboxes). */
-	also?: string[];
-};
-
 const Ctx = createContext<{ open: () => void }>({ open: () => {} });
 export const useCommandMenu = () => useContext(Ctx);
 
-const isTyping = (t: EventTarget | null) =>
+export const isTyping = (t: EventTarget | null) =>
 	t instanceof HTMLElement &&
 	(t.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName));
 
@@ -102,11 +98,16 @@ export function CommandMenu({
 	nav,
 	me,
 	onSwitchOrg,
+	railed,
+	onToggleRail,
 	children,
 }: {
 	nav: NavItem[];
 	me: Me;
 	onSwitchOrg: (id: string) => void;
+	/** The sidebar shows as its icon rail. */
+	railed: boolean;
+	onToggleRail: () => void;
 	children: ReactNode;
 }) {
 	const router = useRouter();
@@ -237,11 +238,29 @@ export function CommandMenu({
 															return <Icon strokeWidth={1.75} />;
 														})()}
 														<span className="min-w-0 flex-1 truncate">
-															{h.title}
-															{h.detail && (
-																<span className="ml-2 text-muted-foreground">
-																	{h.detail}
+															{h.match ? (
+																<span className="block truncate">
+																	{h.title}
 																</span>
+															) : (
+																h.title
+															)}
+															{h.match ? (
+																<span className="block truncate text-xs text-muted-foreground">
+																	{nameOf(h.match.from)}:{" "}
+																	<Snippet
+																		text={h.match.snippet}
+																		highlights={
+																			h.match.highlights
+																		}
+																	/>
+																</span>
+															) : (
+																h.detail && (
+																	<span className="ml-2 text-muted-foreground">
+																		{h.detail}
+																	</span>
+																)
 															)}
 														</span>
 														{h.brand && (
@@ -272,7 +291,22 @@ export function CommandMenu({
 									</Command.Group>
 								)}
 								{q.length > 1 && (
-									<Command.Group heading="Emails">
+									<Command.Group heading="Search">
+										<Item
+											value={`search the inbox ${q}`}
+											icon={MessageSquare}
+											onSelect={() =>
+												run(() =>
+													router.navigate({
+														to: "/received",
+														search: { q },
+													}),
+												)
+											}
+										>
+											Find messages in the Inbox with “
+											<span className="font-medium">{q}</span>”
+										</Item>
 										<Item
 											value={`search emails ${q}`}
 											icon={Search}
@@ -306,6 +340,25 @@ export function CommandMenu({
 											{n.label}
 										</Item>
 									))}
+									{/* Pages inside those, once something is typed. */}
+									{q &&
+										DEEPER.map((n) => (
+											<Item
+												key={n.label}
+												value={`go ${n.label}`}
+												icon={n.icon}
+												onSelect={() =>
+													run(() =>
+														router.navigate({
+															to: n.to,
+															search: n.search ?? {},
+														}),
+													)
+												}
+											>
+												{n.label}
+											</Item>
+										))}
 								</Command.Group>
 								{me.organizations.length > 1 && (
 									<Command.Group heading="Switch organization">
@@ -330,6 +383,19 @@ export function CommandMenu({
 											))}
 									</Command.Group>
 								)}
+								<Command.Group
+									heading="Menu"
+									className="hidden lg:block"
+								>
+									<Item
+										value="collapse expand the menu sidebar"
+										icon={PanelLeft}
+										shortcut={["⌘B"]}
+										onSelect={() => run(onToggleRail)}
+									>
+										{railed ? "Expand the menu" : "Collapse the menu"}
+									</Item>
+								</Command.Group>
 								<Command.Group heading="Theme">
 									<Item
 										value="theme light"

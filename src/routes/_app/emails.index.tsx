@@ -84,7 +84,17 @@ import { cn } from "@/lib/utils";
 
 /** The status filter's sections: how it went, still on its way, and what never arrived. */
 const STATUS_GROUPS: { label: string; values: EmailFilterValue[] }[] = [
-	{ label: "Delivered", values: ["delivered", "opened", "clicked", "complained"] },
+	{
+		label: "Delivered",
+		values: [
+			"delivered",
+			"human_opened",
+			"human_clicked",
+			"auto_opened",
+			"auto_clicked",
+			"complained",
+		],
+	},
 	{ label: "On its way", values: ["sent", "delivery_delayed", "scheduled", "queued"] },
 	{
 		label: "Not delivered",
@@ -103,7 +113,11 @@ const STATUS_GROUPS: { label: string; values: EmailFilterValue[] }[] = [
 
 /** The dot a filter shows: a group or opened/clicked borrow the closest status's colour. */
 const filterDot = (v: EmailFilterValue) =>
-	v === "firewall" || v === "unsubscribed" ? "suppressed" : v;
+	v === "firewall" || v === "unsubscribed"
+		? "suppressed"
+		: v.startsWith("auto_")
+			? "delivered"
+			: v.replace("human_", "");
 
 export const Route = createFileRoute("/_app/emails/")({
 	validateSearch: z.object({
@@ -177,8 +191,10 @@ function EmailsSketch() {
 					? {
 							all: 1000,
 							delivered: 980,
-							opened: 400,
-							clicked: 80,
+							human_opened: 400,
+							human_clicked: 80,
+							auto_opened: 90,
+							auto_clicked: 10,
 							not_delivered: 20,
 							complained: 0,
 							bounced: 12,
@@ -266,6 +282,7 @@ function Emails() {
 	const keyNames = new Map(page.keys.map((k) => [k.id, k.name]));
 	// Every brand: each row says whose it is.
 	const showOrg = page.brands.length > 0 && !search.brand;
+	const sentByFrom = showOrg ? "2xl:table-cell" : "xl:table-cell";
 	const go = (next: Partial<typeof search>) =>
 		navigate({ search: { ...search, after: undefined, ...next }, replace: true });
 	const now = Date.now();
@@ -565,16 +582,25 @@ function Emails() {
 							{/* On phones each row is the whole email, like a mail app's list: no columns to name. */}
 							<TableHeader className="max-sm:hidden">
 								<TableRow>
-									<TableHead className="md:w-[36%]">To</TableHead>
+									{/* With a Brand column, something else waits for a wider screen: the subject keeps its room. */}
+									<TableHead
+										className={
+											showOrg
+												? "md:w-[36%] xl:w-[30%] 2xl:w-[24%]"
+												: "md:w-[36%]"
+										}
+									>
+										To
+									</TableHead>
 									{showOrg && (
-										<TableHead className="hidden w-44 lg:table-cell">
+										<TableHead className="hidden w-44 xl:table-cell">
 											Brand
 										</TableHead>
 									)}
 									<TableHead className="hidden w-40 sm:table-cell">
 										Status
 									</TableHead>
-									<TableHead className="hidden w-44 xl:table-cell">
+									<TableHead className={cn("hidden w-44", sentByFrom)}>
 										Sent by
 									</TableHead>
 									<TableHead className="hidden md:table-cell">Subject</TableHead>
@@ -621,7 +647,7 @@ function Emails() {
 											</div>
 										</TableCell>
 										{showOrg && (
-											<TableCell className="hidden lg:table-cell">
+											<TableCell className="hidden xl:table-cell">
 												<span className="flex min-w-0 items-center gap-2">
 													<OrgAvatar
 														name={names.get(e.organization_id) ?? "?"}
@@ -638,7 +664,12 @@ function Emails() {
 										<TableCell className="hidden sm:table-cell">
 											<StatusBadge status={shownStatus(e)} />
 										</TableCell>
-										<TableCell className="hidden truncate text-muted-foreground xl:table-cell">
+										<TableCell
+											className={cn(
+												"hidden truncate text-muted-foreground",
+												sentByFrom,
+											)}
+										>
 											<Ph>{sentBy(e, keyNames)}</Ph>
 										</TableCell>
 										<TableCell className="hidden truncate text-muted-foreground md:table-cell">
@@ -791,6 +822,8 @@ function ExportEmails({
 									"tags",
 									"opens",
 									"clicks",
+									"automatic_opens",
+									"automatic_clicks",
 								],
 								...data.map((e) => [
 									e.id,
@@ -809,6 +842,8 @@ function ExportEmails({
 									(e.tags ?? []).map((t) => `${t.name}:${t.value}`).join("; "),
 									e.open_count,
 									e.click_count,
+									e.auto_open_count,
+									e.auto_click_count,
 								]),
 							]);
 						} catch (error) {
@@ -974,16 +1009,16 @@ function DrillSummary({
 			rate: pct(summary.delivered, summary.all),
 		},
 		{
-			key: "opened",
+			key: "human_opened",
 			label: "Opened",
-			n: summary.opened,
-			rate: pct(summary.opened, summary.delivered),
+			n: summary.human_opened,
+			rate: pct(summary.human_opened, summary.delivered),
 		},
 		{
-			key: "clicked",
+			key: "human_clicked",
 			label: "Clicked",
-			n: summary.clicked,
-			rate: pct(summary.clicked, summary.delivered),
+			n: summary.human_clicked,
+			rate: pct(summary.human_clicked, summary.delivered),
 		},
 		{
 			key: "not_delivered",

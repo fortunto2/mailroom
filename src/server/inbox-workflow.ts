@@ -149,7 +149,10 @@ export async function updateSettings(inbox: Inbox, patch: unknown, now = Date.no
 	const merge = (was: unknown, v: unknown): unknown => {
 		if (!plain(v) || !plain(was)) return v;
 		const out: Record<string, unknown> = { ...was };
-		for (const [k, x] of Object.entries(v)) out[k] = merge(was[k], x);
+		for (const [k, x] of Object.entries(v)) {
+			if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+			out[k] = merge(was[k], x);
+		}
 		return out;
 	};
 	const next = inboxSettings.parse(merge(current, patch ?? {}));
@@ -396,6 +399,9 @@ export async function assign(
 	return who;
 }
 
+/** Who "assigned" what round robin handed out, as the inbox's activity keeps it. */
+export const ROUND_ROBIN = "Round robin";
+
 /** Round robin: the next of the inbox's members (after the last one), skipping the full. */
 export async function nextInTurn(inbox: Inbox, now = Date.now()) {
 	const s = settingsOf(inbox);
@@ -637,6 +643,8 @@ export async function addNote(actor: InboxActor, x: Conversation, raw: unknown, 
 		updated_at: iso(now),
 	};
 	await db.insert(n).values(row);
+	const { indexMessage } = await import("./message-index");
+	await indexMessage("note", row.id);
 	const { notifyInboxChange } = await import("./inbox-live");
 	await notifyInboxChange(x.organization_id, { kind: "note", conversation_id: x.id });
 	await logInbox(actor, {
@@ -695,6 +703,8 @@ export async function deleteNote(actor: InboxActor, x: Conversation, id: string)
 	if (!own && actor.type === "agent")
 		throw new ApiError(403, "not_yours", "An agent can only delete its own notes");
 	await db.delete(n).where(eq(n.id, id));
+	const { forgetMessages } = await import("./message-index");
+	await forgetMessages("messages", [id]);
 	await logInbox(actor, {
 		brandId: x.organization_id,
 		inboxId: x.inbox_id,
@@ -834,6 +844,7 @@ export async function savedReplyText(
 	const r = await savedReplyFor(actor, id);
 	if (r.inbox_id && r.inbox_id !== x.inbox_id) throw notFound("Saved reply");
 	const inbox = await inboxOf(x.inbox_id);
+	const { maskDigits } = await import("../lib/permissions");
 	const text = fillVariables(r.text, {
 		contact:
 			x.channel === "chat" || x.channel === "whatsapp" || x.channel === "telegram"
@@ -841,7 +852,7 @@ export async function savedReplyText(
 				: x.contact,
 		agent: actor.name,
 		inbox: inbox?.name ?? null,
-		subject: x.subject,
+		subject: actor.masked ? maskDigits(x.subject) : x.subject,
 	});
 	if (o.count !== false)
 		await db
@@ -1264,6 +1275,7 @@ export async function orderRules(inbox: Inbox, ids: string[]) {
 		...ids.filter((id) => rules.some((r) => r.id === id)),
 		...rules.map((r) => r.id).filter((id) => !ids.includes(id)),
 	];
+	if (!order.length) return;
 	await db.batch(
 		order.map((id, i) => db.update(ir).set({ position: i }).where(eq(ir.id, id))) as never,
 	);
@@ -1465,7 +1477,7 @@ export async function onInbound(
 		if (m.created && !assigned && !holderOf(now2, now)) {
 			const next = await nextInTurn(inbox, now);
 			if (next) {
-				await giveTo(now2, next, "Round robin", now);
+				await giveTo(now2, next, ROUND_ROBIN, now);
 			}
 		}
 		await planSla(now2, now, { inbound: true });
@@ -1556,7 +1568,7 @@ async function runAction(
 		}
 		case "round_robin": {
 			const next = await nextInTurn(inbox, now);
-			if (next) await giveTo(x, next, "Round robin", now);
+			if (next) await giveTo(x, next, ROUND_ROBIN, now);
 			return !!next;
 		}
 		case "snooze_hours": {
@@ -2207,9 +2219,9 @@ export async function waitForMessages(
 	need(actor, "read");
 	const since = o.since && !Number.isNaN(Date.parse(o.since)) ? iso(Date.parse(o.since)) : iso();
 	const until = Date.now() + Math.min(Math.max(o.seconds ?? 20, 0), 25) * 1000;
-	const { searchMessages } = await import("./conversations");
+	const { listMessages } = await import("./conversations");
 	for (;;) {
-		const page = await searchMessages(actor, { inbox: o.inbox, after_time: since, limit: 50 });
+		const page = await listMessages(actor, { inbox: o.inbox, after_time: since, limit: 50 });
 		if (page.data.length || Date.now() >= until) {
 			const newest = page.data
 				.map((m) => m.created_at)

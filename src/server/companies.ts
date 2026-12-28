@@ -1,33 +1,23 @@
-import { and, desc, eq, inArray, like, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import { z } from "zod";
+import { isSharedMailDomain } from "../lib/shared-mail-domains";
 import { chunk, db, schema } from "./db";
 import { ApiError, notFound, validation } from "./errors";
+import { contains } from "./queries";
 import { iso } from "./time";
 
 /**
  * B2B Companies / Accounts: group contacts by corporate email domain (or explicit company_id),
  * track plan, MRR, seats & renewal date, and surface account context inside the Inbox sidebar.
+ *
+ * An email domain only files people under a company for the team to see. What a company's people
+ * may read of each other's in the customer portal is a teammate's decision (setCompanyPortal).
  */
 
-const FREE_DOMAINS = new Set([
-	"gmail.com",
-	"googlemail.com",
-	"yahoo.com",
-	"hotmail.com",
-	"outlook.com",
-	"live.com",
-	"icloud.com",
-	"me.com",
-	"proton.me",
-	"protonmail.com",
-	"hey.com",
-	"aol.com",
-	"fastmail.com",
-	"gmx.com",
-	"mail.com",
-]);
-
 export type CompanyRow = typeof schema.companies.$inferSelect;
+
+const DOMAIN_RE =
+	/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.[a-z]{2,}$/;
 
 export const companyInput = z.object({
 	name: z.string().trim().min(1, "name: give the company a name").max(120),
@@ -41,6 +31,7 @@ export const companyInput = z.object({
 	properties: z.record(z.string().max(64), z.union([z.string().max(500), z.number()])).optional(),
 });
 
+/** The domain a company may be worked out from: null for one unrelated people share. */
 export function domainFromEmail(email: string): string | null {
 	const at = email.lastIndexOf("@");
 	if (at < 0) return null;
@@ -48,8 +39,19 @@ export function domainFromEmail(email: string): string | null {
 		.slice(at + 1)
 		.trim()
 		.toLowerCase();
-	if (!dom?.includes(".") || FREE_DOMAINS.has(dom)) return null;
+	if (!dom || !DOMAIN_RE.test(dom) || isSharedMailDomain(dom)) return null;
 	return dom;
+}
+
+/** For a contact's insert: the brand's company at their email domain, or null, in one statement. */
+export function companyIdFor(brandId: string, email: string) {
+	const domain = domainFromEmail(email);
+	const c = schema.companies;
+	return domain
+		? sql<
+				string | null
+			>`(SELECT ${c.id} FROM ${c} WHERE ${c.organization_id} = ${brandId} AND ${c.domain} = ${domain})`
+		: null;
 }
 
 function cleanDomain(raw: string | null | undefined): string | null {
@@ -61,8 +63,7 @@ function cleanDomain(raw: string | null | undefined): string | null {
 		.replace(/^www\./, "")
 		.replace(/\/.*$/, "");
 	if (!d) return null;
-	if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(d))
-		throw validation("domain: enter a valid domain like acme.com");
+	if (!DOMAIN_RE.test(d)) throw validation("domain: enter a valid domain like acme.com");
 	return d;
 }
 
@@ -83,12 +84,21 @@ export function companyView(
 		website: c.website,
 		notes: c.notes,
 		properties: c.properties ?? {},
+		/** Its included people read each other's tickets in the customer portal. */
+		portal_sharing: c.portal_sharing,
 		contacts_count: counts?.contacts ?? 0,
 		open_conversations: counts?.open_conversations ?? 0,
 		created_at: c.created_at,
 		updated_at: c.updated_at,
 	};
 }
+
+/** Contacts at the company's own domain (exact suffix match: avoids D1's 50-byte LIKE limit and _/% wildcards). */
+const atDomain = (domain: string | null) => {
+	if (!domain || isSharedMailDomain(domain)) return undefined;
+	const suffix = `@${domain.toLowerCase()}`;
+	return sql`substr(lower(${schema.contacts.email}), -${suffix.length}) = ${suffix}`;
+};
 
 export async function listCompanies(
 	brands: string[],
@@ -105,9 +115,9 @@ export async function listCompanies(
 				o.plan ? eq(schema.companies.plan, o.plan) : undefined,
 				q
 					? or(
-							like(schema.companies.name, `%${q}%`),
-							like(schema.companies.domain, `%${q}%`),
-							like(schema.companies.plan, `%${q}%`),
+							contains(schema.companies.name, q),
+							contains(schema.companies.domain, q),
+							contains(schema.companies.plan, q),
 						)
 					: undefined,
 			),
@@ -118,14 +128,20 @@ export async function listCompanies(
 	if (!rows.length) return [];
 	const ids = rows.map((r) => r.id);
 	const countMap = new Map<string, number>();
-	for (const part of chunk(ids)) {
+	const partSize = Math.max(1, 90 - brands.length);
+	for (const part of chunk(ids, partSize)) {
 		const counts = await db
 			.select({
 				company_id: schema.contacts.company_id,
 				n: sql<number>`count(*)`,
 			})
 			.from(schema.contacts)
-			.where(inArray(schema.contacts.company_id, part))
+			.where(
+				and(
+					inArray(schema.contacts.organization_id, brands),
+					inArray(schema.contacts.company_id, part),
+				),
+			)
 			.groupBy(schema.contacts.company_id);
 		for (const c of counts) if (c.company_id) countMap.set(c.company_id, Number(c.n));
 	}
@@ -147,13 +163,14 @@ export async function getCompany(brands: string[], id: string) {
 		.where(
 			and(
 				eq(schema.contacts.organization_id, row.organization_id),
-				or(
-					eq(schema.contacts.company_id, row.id),
-					row.domain ? like(schema.contacts.email, `%@${row.domain}`) : undefined,
-				),
+				or(eq(schema.contacts.company_id, row.id), atDomain(row.domain)),
 			),
 		)
-		.orderBy(desc(schema.contacts.updated_at))
+		// The people the portal shares tickets with first: they must never fall off the list.
+		.orderBy(
+			sql`${schema.contacts.portal_company_id} IS ${row.id} DESC`,
+			desc(schema.contacts.updated_at),
+		)
 		.limit(100);
 
 	const emails = [...new Set(members.map((m) => m.email.toLowerCase()))];
@@ -194,6 +211,8 @@ export async function getCompany(brands: string[], id: string) {
 			first_name: m.first_name,
 			last_name: m.last_name,
 			unsubscribed: m.unsubscribed,
+			/** A teammate included them: with sharing on, they read the company's tickets. */
+			portal_access: m.portal_company_id === row.id,
 			created_at: m.created_at,
 		})),
 		conversations: convs,
@@ -256,7 +275,7 @@ export async function upsertCompany(
 		id: existing?.id ?? `cmp_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`,
 		organization_id: brandId,
 		name: v.name,
-		domain: domain !== undefined ? domain : (existing?.domain ?? null),
+		domain: v.domain !== undefined ? domain : (existing?.domain ?? null),
 		plan: v.plan !== undefined ? v.plan || null : (existing?.plan ?? null),
 		mrr: v.mrr !== undefined ? v.mrr : (existing?.mrr ?? null),
 		seats: v.seats !== undefined ? v.seats : (existing?.seats ?? null),
@@ -268,25 +287,37 @@ export async function upsertCompany(
 			v.properties !== undefined
 				? { ...(existing?.properties ?? {}), ...v.properties }
 				: (existing?.properties ?? null),
+		portal_sharing: existing?.portal_sharing ?? false,
 		created_at: existing?.created_at ?? iso(now),
 		updated_at: iso(now),
 	};
 
 	if (existing) {
-		await db.update(schema.companies).set(row).where(eq(schema.companies.id, existing.id));
+		// Not portal_sharing: only setCompanyPortal writes it.
+		const { portal_sharing: _kept, ...set } = row;
+		await db
+			.update(schema.companies)
+			.set(set)
+			.where(
+				and(
+					eq(schema.companies.id, existing.id),
+					eq(schema.companies.organization_id, brandId),
+				),
+			);
 	} else {
 		await db.insert(schema.companies).values(row);
 	}
 
 	// Auto-associate unlinked contacts matching this company's corporate domain
-	if (row.domain) {
+	const domainMatch = atDomain(row.domain);
+	if (domainMatch) {
 		await db
 			.update(schema.contacts)
 			.set({ company_id: row.id })
 			.where(
 				and(
 					eq(schema.contacts.organization_id, brandId),
-					like(schema.contacts.email, `%@${row.domain}`),
+					domainMatch,
 					sql`${schema.contacts.company_id} IS NULL`,
 				),
 			);
@@ -300,9 +331,107 @@ export async function deleteCompany(brands: string[], id: string) {
 	const [removed] = await db
 		.delete(schema.companies)
 		.where(and(eq(schema.companies.id, id), inArray(schema.companies.organization_id, brands)))
-		.returning({ id: schema.companies.id });
+		.returning({
+			id: schema.companies.id,
+			organization_id: schema.companies.organization_id,
+		});
 	if (!removed) throw notFound("Company");
+	// Its people belong to no company now, so one made again for the domain finds them.
+	await db
+		.update(schema.contacts)
+		.set({ company_id: null })
+		.where(
+			and(
+				eq(schema.contacts.organization_id, removed.organization_id),
+				eq(schema.contacts.company_id, removed.id),
+			),
+		);
+	await db
+		.update(schema.contacts)
+		.set({ portal_company_id: null })
+		.where(
+			and(
+				eq(schema.contacts.organization_id, removed.organization_id),
+				eq(schema.contacts.portal_company_id, removed.id),
+			),
+		);
 	return { deleted: true, id: removed.id };
+}
+
+export const companyPortalInput = z.object({
+	/** Let the company's included people read each other's tickets in the customer portal. */
+	sharing: z.boolean().optional(),
+	/** Contacts (ids) to include, and to leave out. */
+	include: z.array(z.string().min(1).max(64)).max(200).optional(),
+	exclude: z.array(z.string().min(1).max(64)).max(200).optional(),
+});
+
+/**
+ * Who reads whose tickets in the customer portal. Both halves are a teammate's: the company's
+ * switch, and each person in it. Being at the company's email domain, or filed under it by one,
+ * never counts: anyone at a university or an internet provider would be in.
+ */
+export async function setCompanyPortal(
+	brands: string[],
+	id: string,
+	raw: unknown,
+	now = Date.now(),
+) {
+	const v = companyPortalInput.parse(raw ?? {});
+	const { company } = await getCompany(brands, id);
+	const ct = schema.contacts;
+	const mine = eq(ct.organization_id, company.brand_id);
+	const include = [...new Set(v.include ?? [])];
+	const found: { id: string; email: string; company_id: string | null }[] = [];
+	for (const part of chunk(include, 80))
+		found.push(
+			...(await db
+				.select({ id: ct.id, email: ct.email, company_id: ct.company_id })
+				.from(ct)
+				.where(and(mine, inArray(ct.id, part)))),
+		);
+	if (found.length !== include.length) throw notFound("Contact");
+	const elsewhere = found.find((x) => x.company_id && x.company_id !== id);
+	if (elsewhere) throw validation(`include: ${elsewhere.email} belongs to another company`);
+	for (const part of chunk(include, 80))
+		await db
+			.update(ct)
+			.set({ company_id: id, portal_company_id: id })
+			.where(and(mine, inArray(ct.id, part)));
+	for (const part of chunk([...new Set(v.exclude ?? [])], 80))
+		await db
+			.update(ct)
+			.set({ portal_company_id: null })
+			.where(and(mine, eq(ct.portal_company_id, id), inArray(ct.id, part)));
+	if (v.sharing !== undefined)
+		await db
+			.update(schema.companies)
+			.set({ portal_sharing: v.sharing, updated_at: iso(now) })
+			.where(
+				and(
+					eq(schema.companies.id, id),
+					eq(schema.companies.organization_id, company.brand_id),
+				),
+			);
+	return getCompany(brands, id);
+}
+
+/** The company whose tickets someone may read in the portal, as it stands right now. */
+export async function portalCompanyFor(brandId: string, email: string) {
+	const row = await db
+		.select({ id: schema.companies.id, name: schema.companies.name })
+		.from(schema.contacts)
+		.innerJoin(schema.companies, eq(schema.companies.id, schema.contacts.portal_company_id))
+		.where(
+			and(
+				eq(schema.contacts.organization_id, brandId),
+				eq(schema.contacts.email, email.trim().toLowerCase()),
+				eq(schema.companies.organization_id, brandId),
+				eq(schema.companies.portal_sharing, true),
+			),
+		)
+		.get();
+	return row ?? null;
 }
 
 /** Look up the Company card for a contact email (explicit company_id OR corporate email domain). */
@@ -319,7 +448,12 @@ export async function companyForEmail(brandId: string, email: string | null | un
 		row = await db
 			.select()
 			.from(schema.companies)
-			.where(eq(schema.companies.id, contact.company_id))
+			.where(
+				and(
+					eq(schema.companies.id, contact.company_id),
+					eq(schema.companies.organization_id, brandId),
+				),
+			)
 			.get();
 	}
 	if (!row) {
@@ -344,10 +478,7 @@ export async function companyForEmail(brandId: string, email: string | null | un
 		.where(
 			and(
 				eq(schema.contacts.organization_id, brandId),
-				or(
-					eq(schema.contacts.company_id, row.id),
-					row.domain ? like(schema.contacts.email, `%@${row.domain}`) : undefined,
-				),
+				or(eq(schema.contacts.company_id, row.id), atDomain(row.domain)),
 			),
 		)
 		.get();

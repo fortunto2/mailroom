@@ -4,6 +4,7 @@ import { findBimi } from "../../lib/bimi";
 import { explainBounce } from "../../lib/bounces";
 import { findDmarc, txtRecords } from "../../lib/dmarc";
 import { maskDigits } from "../../lib/roles";
+import type { SetupAction } from "../../lib/setup";
 import { archiveBucket, archiveLink, listArchive } from "../archive";
 import { brandIds, brandIn, brandNames, getBrand, removeBrand, viewScope } from "../brands";
 import { db, schema } from "../db";
@@ -304,6 +305,13 @@ const WORKFLOW_TOOLS: Tool[] = [
 	},
 ];
 
+const AWS_USER_STEPS = [
+	"Download aws/mailroom.json from the Mailroom repo (or the dashboard's AWS account page).",
+	"In the AWS console, in the region to send from: CloudFormation › Create stack › Upload a template file.",
+	"The stack's Outputs have AWS_REGION, AWS_ACCESS_KEY_ID and a link to the secret in Secrets Manager.",
+	"Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY as the Worker's secrets, and AWS_REGION as its variable. Never paste the secret in a chat.",
+];
+
 const adminOnly = (ctx: McpContext) => {
 	if (!ctx.isAdmin)
 		throw new ApiError(403, "forbidden", "Only this deployment's admins can do this.");
@@ -453,7 +461,7 @@ export const SETTINGS_TOOLS: Tool[] = [
 		name: "list_webhook_deliveries",
 		title: "Webhook deliveries",
 		description:
-			"The last 100 deliveries to a webhook endpoint: event, status, attempts, the endpoint's answer, and when it'll try again.",
+			"The last 100 deliveries to a webhook endpoint: event, status (pending, delivered, failed or skipped), attempts, the endpoint's answer, and when it'll try again. A skipped one is a retry that no longer mattered (update_webhook's skip_stale_retries); skip_reason says why: replied, resolved or newer_message.",
 		input: { organization, webhook: z.string() },
 		readOnly: true,
 		run: async (a, ctx) => {
@@ -474,7 +482,8 @@ export const SETTINGS_TOOLS: Tool[] = [
 	{
 		name: "replay_webhook_delivery",
 		title: "Replay one webhook delivery",
-		description: "Sends one delivery again (list_webhook_deliveries gives its id).",
+		description:
+			"Sends one delivery again, a skipped one too (list_webhook_deliveries gives its id).",
 		input: { organization, delivery: z.string() },
 		openWorld: true,
 		run: async (a, ctx) => {
@@ -623,19 +632,30 @@ export const SETTINGS_TOOLS: Tool[] = [
 					(!e.recipient || e.recipient === s.address),
 			);
 			const names = await brandNames(all.map((r) => r.organization_id));
+			const mask = (v: string | null) => (org.masked && v ? maskDigits(v) : v);
 			return {
-				suppression: { ...s, brand: names.get(s.organization_id) ?? null },
+				suppression: {
+					...s,
+					address: org.masked ? maskDigits(s.address) : s.address,
+					detail: mask(s.detail),
+					brand: names.get(s.organization_id) ?? null,
+				},
 				also: all
 					.filter((r) => r !== s)
-					.map((r) => ({ ...r, brand: names.get(r.organization_id) ?? null })),
+					.map((r) => ({
+						...r,
+						address: org.masked ? maskDigits(r.address) : r.address,
+						detail: mask(r.detail),
+						brand: names.get(r.organization_id) ?? null,
+					})),
 				email: email
 					? {
 							id: email.id,
 							subject: org.masked ? maskDigits(email.subject) : email.subject,
-							from: email.from,
+							from: org.masked ? maskDigits(email.from) : email.from,
 							status: email.status,
 							bounce_type: email.bounce_type,
-							error: email.error,
+							error: mask(email.error),
 							created_at: email.created_at,
 						}
 					: null,
@@ -645,8 +665,8 @@ export const SETTINGS_TOOLS: Tool[] = [
 						? explainBounce({
 								type: "Permanent",
 								subType: email?.bounce_type?.split("/")[1] ?? null,
-								message: s.detail,
-								recipient: s.address,
+								message: mask(s.detail),
+								recipient: org.masked ? maskDigits(s.address) : s.address,
 							})
 						: null,
 			};
@@ -750,13 +770,21 @@ export const SETTINGS_TOOLS: Tool[] = [
 					return w ? m.chatWidgetView(w) : null;
 				}),
 			]);
+			const activityRows = activity.map(activityView);
 			return {
 				...inboxView(inbox),
 				retention_days: inbox.retention_days,
 				credentials: credentials.map(credentialView),
 				webhooks: hooks.map(({ secret: _s, ...h }) => h),
 				chat,
-				activity: activity.map(activityView),
+				activity: org.masked
+					? activityRows.map((r) => {
+							if (!r.detail || typeof r.detail !== "object") return r;
+							const d = r.detail as Record<string, unknown>;
+							if (typeof d.subject !== "string") return r;
+							return { ...r, detail: { ...d, subject: maskDigits(d.subject) } };
+						})
+					: activityRows,
 			};
 		},
 	},
@@ -815,13 +843,13 @@ export const SETTINGS_TOOLS: Tool[] = [
 		name: "update_inbox_credential",
 		title: "Change or revoke an inbox credential",
 		description:
-			"Changes what an agent's credential may do: permissions (read, attachments, triage, draft, send), send_scope (replies: only people already in the conversation; anyone), scope (inbox, inboxes: inbox_ids, brand: every inbox of the brand). revoke: true stops it at once. New credentials and their tokens are made in the dashboard.",
+			"Changes what an agent's credential may do: permissions (read, attachments, triage, notes, draft, send), send_scope (replies: only people already in the conversation; anyone), scope (inbox, inboxes: inbox_ids, brand: every inbox of the brand). revoke: true stops it at once. New credentials and their tokens are made in the dashboard.",
 		input: {
 			organization,
 			inbox: z.string(),
 			credential: z.string(),
 			permissions: z
-				.array(z.enum(["read", "attachments", "triage", "draft", "send"]))
+				.array(z.enum(["read", "attachments", "triage", "notes", "draft", "send"]))
 				.optional(),
 			send_scope: z.enum(["replies", "anyone"]).optional(),
 			scope: z.enum(["inbox", "inboxes", "brand"]).optional(),
@@ -1071,6 +1099,54 @@ export const SETTINGS_TOOLS: Tool[] = [
 		},
 	},
 	{
+		name: "setup_status",
+		title: "Setup checklist",
+		description:
+			"What's left before an organization's first delivered email (the checklist on Overview): AWS keys, SES region, SES sandbox and production access, delivery events, sending setup, a verified domain and the first email; or, through Resend or Postmark, its key and webhook instead of the AWS steps. Each item has its state (done, todo, waiting, failed, blocked by an earlier one), what to do, AWS's or the mail server's own error, and the tool or page that moves it on. next is the one to do now. aws_user says how to make Mailroom's IAM user.",
+		input: { organization },
+		readOnly: true,
+		openWorld: true,
+		run: async (a, ctx) => {
+			const org = orgAt(ctx, a.organization);
+			const { setupStatus } = await import("../setup-status");
+			const s = await setupStatus(org.id, {
+				isAdmin: ctx.isAdmin,
+				can: (p) => org.access.can(p),
+			});
+			const how = (action: SetupAction | null) => {
+				if (!action) return null;
+				if (action.kind === "url") return { label: action.label, url: action.url };
+				if (action.kind === "page") {
+					const query = action.search ? `?${new URLSearchParams(action.search)}` : "";
+					const hash = action.hash ? `#${action.hash}` : "";
+					return {
+						label: action.label,
+						url: dashboardUrl(org, `${action.to}${query}${hash}`),
+					};
+				}
+				if (action.kind === "test")
+					return { label: action.label, tool: "send_email", from: action.from };
+				return action.run === "events"
+					? { label: action.label, tool: "aws_account", input: { action: "set_up" } }
+					: { label: action.label, tool: "set_up_sending" };
+			};
+			const keys = s.items.find((i) => i.key === "keys");
+			return {
+				...s,
+				items: s.items.map((i) => ({ ...i, action: how(i.action) })),
+				...(ctx.isAdmin && keys && keys.state !== "done"
+					? { aws_user: AWS_USER_STEPS }
+					: {}),
+				...(s.can_skip_aws
+					? {
+							skip_aws:
+								"Already have a Resend or Postmark account? Paste its API key in the checklist on Overview (never here) and none of the AWS steps are needed.",
+						}
+					: {}),
+			};
+		},
+	},
+	{
 		name: "aws_account",
 		title: "The deployment's AWS account",
 		description:
@@ -1082,7 +1158,14 @@ export const SETTINGS_TOOLS: Tool[] = [
 			adminOnly(ctx);
 			if (a.action === "set_up") {
 				const { setUpAccount } = await import("../provision");
-				return setUpAccount();
+				try {
+					return await setUpAccount();
+				} catch (error) {
+					if (error instanceof ApiError) throw error;
+					const { awsProblem } = await import("../setup-status");
+					console.error("aws: account not set up", error);
+					throw new ApiError(502, "aws_error", awsProblem(error));
+				}
 			}
 			const { awsCosts } = await import("../costs");
 			const costs = await awsCosts({ force: true });

@@ -3,6 +3,7 @@ import { useId, useMemo, useState } from "react";
 import { Area, AreaChart, CartesianGrid, XAxis, YAxis } from "recharts";
 import { Card } from "@/components/ui/card";
 import { type ChartConfig, ChartContainer, ChartTooltip } from "@/components/ui/chart";
+import { safeHref } from "@/lib/safe-url";
 import { Ph } from "@/lib/sketch";
 import { cn } from "@/lib/utils";
 
@@ -12,6 +13,8 @@ export type Report = {
 	links: { url: string; clicks: number; people: number }[];
 	timeline: { hour: string; opens: number; clicks: number }[];
 	apps: { name: string; opens: number }[];
+	/** Opens and clicks a machine made, in none of the above. */
+	automatic: { opens: number; clicks: number };
 };
 
 const OPENS = "var(--chart-1)";
@@ -38,7 +41,12 @@ export function BroadcastReport({
 				links={report.links}
 				sent={sent}
 			/>
-			{report.apps.length > 0 && <Apps apps={report.apps} />}
+			{report.apps.length > 0 && (
+				<Apps
+					apps={report.apps}
+					automatic={report.automatic.opens}
+				/>
+			)}
 		</div>
 	);
 }
@@ -60,7 +68,7 @@ function Timeline({ report }: { report: Report }) {
 				<div>
 					<h2 className="text-sm font-semibold">Opens and clicks over time</h2>
 					<p className="mt-0.5 text-xs text-muted-foreground">
-						First opens and clicks, hour by hour, for three days after it went.
+						People's first opens and clicks, hour by hour, for three days after it went.
 					</p>
 				</div>
 				<div className="flex items-center gap-4 text-xs text-muted-foreground">
@@ -257,17 +265,23 @@ function ClickMap({ html, links, sent }: { html: string; links: Report["links"];
 										<span className="w-4 text-xs text-muted-foreground tabular-nums">
 											{i + 1}
 										</span>
-										<a
-											href={l.url}
-											target="_blank"
-											rel="noreferrer"
-											className="group flex min-w-0 flex-1 items-center gap-1.5 text-sm"
-										>
-											<span className="truncate">
-												{l.url.replace(/^https?:\/\//, "")}
+										{safeHref(l.url) ? (
+											<a
+												href={safeHref(l.url)}
+												target="_blank"
+												rel="noopener noreferrer"
+												className="group flex min-w-0 flex-1 items-center gap-1.5 text-sm"
+											>
+												<span className="truncate">
+													{l.url.replace(/^https?:\/\//, "")}
+												</span>
+												<ExternalLink className="size-3 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 pointer-coarse:opacity-70" />
+											</a>
+										) : (
+											<span className="min-w-0 flex-1 truncate text-sm text-muted-foreground">
+												{l.url}
 											</span>
-											<ExternalLink className="size-3 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 pointer-coarse:opacity-70" />
-										</a>
+										)}
 										<span className="text-sm font-semibold tabular-nums">
 											<Ph>{l.people.toLocaleString()}</Ph>
 										</span>
@@ -295,15 +309,16 @@ function ClickMap({ html, links, sent }: { html: string; links: Report["links"];
 	);
 }
 
-function Apps({ apps }: { apps: Report["apps"] }) {
+function Apps({ apps, automatic }: { apps: Report["apps"]; automatic: number }) {
 	const total = apps.reduce((a, x) => a + x.opens, 0) || 1;
 	return (
 		<Card className="gap-0 p-0">
 			<div className="border-b border-border/70 px-5 py-4">
 				<h2 className="text-sm font-semibold">Where it was read</h2>
 				<p className="mt-0.5 text-xs text-muted-foreground">
-					Email apps, from the opens. Apple Mail can open emails by itself, so its share
-					runs high.
+					{automatic
+						? `Email apps, from people's opens. ${automatic.toLocaleString()} automatic ${automatic === 1 ? "open is" : "opens are"} left out. Apple Mail's are among them, so its real share is higher.`
+						: "Email apps, from the opens."}
 				</p>
 			</div>
 			<ul className="grid gap-x-8 gap-y-3 px-5 py-4 sm:grid-cols-2">

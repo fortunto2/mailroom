@@ -42,8 +42,10 @@ import { ContentChecks } from "@/components/content-checks";
 import { useCopy } from "@/components/copy";
 import { DateTimePicker } from "@/components/date-picker";
 import { Choice, Labeled, SwitchRow } from "@/components/design-controls";
+import { DraftGuard, DraftStatus } from "@/components/draft-status";
 import { EmailBuilder } from "@/components/email-builder";
 import { EmailContent } from "@/components/email-content";
+import { HumanNote } from "@/components/human-note";
 import { ClientSelect, InboxNotes } from "@/components/inbox-notes";
 import { ListSelect } from "@/components/list-dialogs";
 import { LiveFrame } from "@/components/live-frame";
@@ -114,10 +116,14 @@ import {
 	useRememberRows,
 	useSketching,
 } from "@/lib/sketch";
+import { steady } from "@/lib/steady";
+import { useDraft } from "@/lib/use-draft";
 import { cn } from "@/lib/utils";
 
+const load = steady((id) => getBroadcastFn({ data: { id } }));
+
 export const Route = createFileRoute("/_app/broadcasts/$id")({
-	loader: ({ params }) => getBroadcastFn({ data: { id: params.id } }),
+	loader: ({ params }) => load(params.id),
 	head: ({ loaderData }) => ({
 		meta: [{ title: `${loaderData?.broadcast.name ?? "Broadcast"} · Mailroom` }],
 	}),
@@ -181,6 +187,7 @@ function BroadcastSketch() {
 						created_at: ago(60 * 24),
 						updated_at: ago(60),
 					},
+					progress: null,
 					needs_approval: false,
 					approved: false,
 					people: {},
@@ -205,6 +212,8 @@ function BroadcastSketch() {
 						delivered: 0,
 						opened: 0,
 						clicked: 0,
+						human_opened: 0,
+						human_clicked: 0,
 						bounced: 0,
 						complained: 0,
 						failed: 0,
@@ -319,41 +328,46 @@ function BroadcastPage() {
 		await router.invalidate();
 		await comments.load();
 	};
-	const [form, setForm] = useState<Form>(() => formOf(saved));
-	// biome-ignore lint/correctness/useExhaustiveDependencies: only when the saved broadcast changes
-	useEffect(() => setForm(formOf(saved)), [saved.updated_at, saved.id]);
-	const dirty = JSON.stringify(toFields(form)) !== JSON.stringify(toFields(formOf(saved)));
-	const [busy, setBusy] = useState(false);
+	const [building, setBuilding] = useState(false);
+	const editing = useDraft({
+		id: saved.id,
+		at: saved.updated_at,
+		form: () => formOf(saved),
+		toFields,
+		editable: canManage,
+		// Saving changes to an approved broadcast ends its approval: that's the person's to do.
+		automatic: editable && !data.approved,
+		send: ({ id, fields, seen }) => saveBroadcastFn({ data: { id, fields, seen } }),
+		reload: !building,
+	});
+	const { form, set, dirty, save, settle } = editing;
+	const busy = !!editing.busy;
 	const [sending, setSending] = useState(false);
 	const [testing, setTesting] = useState(false);
 	const [deleting, setDeleting] = useState(false);
 	const [stopping, setStopping] = useState(false);
-	const set = <K extends keyof Form>(k: K, v: Form[K]) => setForm((f) => ({ ...f, [k]: v }));
-	const [building, setBuilding] = useState(false);
-	const shown = useMemo(
-		() => (form.design ? { ...form, html: renderEmail(form.design) } : form),
-		[form],
-	);
+	// Scheduled or sent, it shows what goes out, not changes that didn't make it in.
+	const shown = useMemo(() => {
+		const f = draft ? form : formOf(saved);
+		return f.design ? { ...f, html: renderEmail(f.design) } : f;
+	}, [draft, form, saved]);
 
-	const save = async (quiet = false) => {
-		setBusy(true);
-		try {
-			await saveBroadcastFn({ data: { id: saved.id, fields: toFields(form) } });
-			if (!quiet) toast.success("Draft saved");
-			await router.invalidate();
-			return true;
-		} catch (error) {
-			toast.error(await errorMessage(error));
-			return false;
-		} finally {
-			setBusy(false);
-		}
+	const saveNow = async () => {
+		if (await save()) toast.success("Draft saved");
 	};
 
 	const segment = data.segments.find((s) => s.id === saved.segment_id);
 	const topic = data.topics.find((t) => t.id === saved.topic_id);
+	// "sent" says every email is in the queue: until they've left it can still be stopped.
+	const leaving =
+		saved.status === "sent" &&
+		data.progress !== null &&
+		data.progress.left + data.progress.later > 0;
 	const live =
-		saved.status === "sending" || saved.status === "scheduled" || saved.status === "testing";
+		leaving ||
+		saved.status === "sending" ||
+		saved.status === "scheduled" ||
+		saved.status === "testing";
 	const [resending, setResending] = useState(false);
 
 	return (
@@ -379,20 +393,25 @@ function BroadcastPage() {
 						<>
 							{editable && (
 								<>
+									{/* On a phone, its own line: the buttons don't move as it changes. */}
+									<DraftStatus
+										draft={editing}
+										className="w-full text-left sm:w-auto"
+									/>
 									<Button
 										variant="outline"
 										className="hidden sm:inline-flex"
 										disabled={!dirty || busy}
-										onClick={() => save()}
+										onClick={saveNow}
 									>
 										{busy && <Spinner />}
 										Save draft
 									</Button>
-									{canSend && (cleared || dirty) ? (
+									{canSend && cleared ? (
 										<Button
 											disabled={busy}
 											onClick={async () => {
-												if (dirty && !(await save(true))) return;
+												if (!(await settle())) return;
 												// Saving changes ends an approval; ask again if it's needed.
 												if (data.needs_approval && dirty) {
 													setAsking(true);
@@ -408,7 +427,7 @@ function BroadcastPage() {
 										<Button
 											disabled={busy}
 											onClick={async () => {
-												if (dirty && !(await save(true))) return;
+												if (!(await settle())) return;
 												setAsking(true);
 											}}
 										>
@@ -430,15 +449,20 @@ function BroadcastPage() {
 									<span className="hidden lg:inline">Comments</span>
 								)}
 							</Button>
-							{canSend && saved.status === "sent" && (data.nonOpeners ?? 0) > 0 && (
-								<Button
-									variant="outline"
-									onClick={() => setResending(true)}
-								>
-									<Repeat2 />
-									<span className="hidden sm:inline">Resend to non-openers</span>
-								</Button>
-							)}
+							{canSend &&
+								saved.status === "sent" &&
+								!leaving &&
+								(data.nonOpeners ?? 0) > 0 && (
+									<Button
+										variant="outline"
+										onClick={() => setResending(true)}
+									>
+										<Repeat2 />
+										<span className="hidden sm:inline">
+											Resend to non-openers
+										</span>
+									</Button>
+								)}
 							{canSend && live && (
 								<Button
 									variant="outline"
@@ -468,13 +492,17 @@ function BroadcastPage() {
 								broadcast={saved}
 								canManage={canManage}
 								canSave={editable && dirty && !busy}
-								onSave={() => save()}
+								onSave={saveNow}
 								onTest={async () => {
-									if (dirty && !(await save(true))) return;
+									if (editable && !(await settle())) return;
 									setTesting(true);
 								}}
 								onDelete={() => setDeleting(true)}
-								onHistory={() => setHistory(true)}
+								onHistory={async () => {
+									// What's here is kept as a version before another replaces it.
+									await editing.flush();
+									setHistory(true);
+								}}
 							/>
 						</>
 					}
@@ -511,7 +539,10 @@ function BroadcastPage() {
 				open={history}
 				onOpenChange={setHistory}
 				canRestore={editable}
-				onRestored={refresh}
+				onRestored={async () => {
+					await editing.takeTheirs();
+					await comments.load();
+				}}
 			/>
 			<RequestReviewDialog
 				id={saved.id}
@@ -535,8 +566,9 @@ function BroadcastPage() {
 				onConfirm={async () => {
 					try {
 						await deleteBroadcastFn({ data: { id: saved.id } });
+						editing.drop();
 						toast.success("Broadcast deleted");
-						await router.navigate({ to: "/broadcasts" });
+						await router.navigate({ to: "/broadcasts", ignoreBlocker: true });
 					} catch (error) {
 						toast.error(await errorMessage(error));
 					}
@@ -590,23 +622,22 @@ function BroadcastPage() {
 					onClose={() => {
 						setFocus(null);
 						setBuilding(false);
+						void editing.rest();
 					}}
 					actions={
 						<>
-							<span className="hidden text-xs text-muted-foreground md:inline">
-								{dirty ? "Unsaved changes" : "Saved"}
-							</span>
+							<DraftStatus draft={editing} />
 							<Button
 								variant="outline"
 								disabled={!dirty || busy}
-								onClick={() => save()}
+								onClick={saveNow}
 							>
 								{busy && <Spinner />}
 								Save
 							</Button>
 							<Button
 								onClick={async () => {
-									if (dirty && !(await save(true))) return;
+									if (!(await settle())) return;
 									setBuilding(false);
 								}}
 							>
@@ -616,6 +647,7 @@ function BroadcastPage() {
 					}
 				/>
 			)}
+			{canManage && <DraftGuard draft={editing} />}
 			<ResendDialog
 				open={resending}
 				onOpenChange={setResending}
@@ -631,7 +663,7 @@ function BroadcastPage() {
 
 			<Facts className="border-b border-border/70 pb-8">
 				<Fact label="Status">
-					<BroadcastStatus status={saved.status} />
+					<BroadcastStatus status={leaving ? "sending" : saved.status} />
 				</Fact>
 				{draft && saved.planned_on && (
 					<Fact label="Planned for">
@@ -725,13 +757,36 @@ function BroadcastPage() {
 				</Fact>
 			</Facts>
 
+			{!draft && dirty && (
+				<p className="rounded-lg bg-warning/10 px-4 py-3 text-sm">
+					{saved.status === "scheduled"
+						? "Your latest changes aren't in this broadcast: it was scheduled before they were saved. Unschedule it to go on with them."
+						: "Your latest changes aren't in this broadcast: it was sent before they were saved."}
+				</p>
+			)}
+
 			{saved.error && (
 				<p className="rounded-lg bg-destructive/10 px-4 py-3 text-sm text-destructive">
 					{saved.error}
 				</p>
 			)}
 
-			{!draft && <Stats stats={data.stats} />}
+			{!draft && (
+				<div className="flex flex-col gap-2.5">
+					<Stats stats={data.stats} />
+					<HumanNote
+						stats={data.stats}
+						from={saved.sent_at}
+						className="px-1"
+					/>
+				</div>
+			)}
+			{data.progress && (
+				<Progress
+					progress={data.progress}
+					adding={saved.status === "sending"}
+				/>
+			)}
 			{saved.ab_test && saved.status !== "draft" && saved.status !== "scheduled" && (
 				<AbResults
 					broadcast={saved}
@@ -769,11 +824,11 @@ function BroadcastPage() {
 							data={data}
 							onBuild={() => setBuilding(true)}
 							onTemplate={async (template) => {
-								if (dirty && !(await save(true))) return;
+								if (!(await settle())) return;
 								try {
 									await applyTemplateFn({ data: { id: saved.id, template } });
 									toast.success("Template's content copied in");
-									await router.invalidate();
+									await editing.takeTheirs();
 								} catch (error) {
 									toast.error(await errorMessage(error));
 								}
@@ -837,7 +892,7 @@ function AbResults({
 	if (!ab) return null;
 	const subjects = [x.subject, ...ab.subjects];
 	const rate = (v: (typeof variants)[number] | undefined) =>
-		v?.sent ? (ab.metric === "clicks" ? v.clicked : v.opened) / v.sent : 0;
+		v?.sent ? (ab.metric === "clicks" ? v.human_clicked : v.human_opened) / v.sent : 0;
 	const best = Math.max(
 		...subjects.map((_, i) => rate(variants.find((v) => v.variant === i))),
 		0,
@@ -904,8 +959,8 @@ function AbResults({
 							<p className="ml-9 text-xs text-muted-foreground tabular-nums">
 								<Ph>
 									{(v?.sent ?? 0).toLocaleString()} sent ·{" "}
-									{(v?.opened ?? 0).toLocaleString()} opened ·{" "}
-									{(v?.clicked ?? 0).toLocaleString()} clicked
+									{(v?.human_opened ?? 0).toLocaleString()} opened ·{" "}
+									{(v?.human_clicked ?? 0).toLocaleString()} clicked
 								</Ph>
 							</p>
 						</li>
@@ -1000,13 +1055,57 @@ function ResendDialog({
 	);
 }
 
+/** "about 4 minutes": never more exact than it can be. */
+function about(seconds: number) {
+	if (seconds < 60) return "less than a minute";
+	const minutes = Math.ceil(seconds / 60);
+	if (minutes < 90) return `about ${minutes} ${minutes === 1 ? "minute" : "minutes"}`;
+	const hours = Math.round(minutes / 60);
+	return `about ${hours} hours`;
+}
+
+/** What's left to send, how fast it's really going and how long that takes; it keeps itself fresh. */
+function Progress({
+	progress,
+	adding,
+}: {
+	progress: NonNullable<Data["progress"]>;
+	/** Contacts are still being queued: what's left will grow. */
+	adding: boolean;
+}) {
+	const router = useRouter();
+	const { left, later, next, per_second, seconds_left } = progress;
+	const going = left > 0;
+	useEffect(() => {
+		if (!going) return;
+		const timer = setInterval(() => {
+			if (document.visibilityState === "visible") void router.invalidate();
+		}, 10_000);
+		return () => clearInterval(timer);
+	}, [going, router]);
+	return (
+		<p className="-mt-2 text-sm text-muted-foreground tabular-nums">
+			{going && `${left.toLocaleString()} left to send`}
+			{going &&
+				seconds_left !== null &&
+				per_second !== null &&
+				`, ${about(seconds_left)} at ${per_second < 10 ? per_second : Math.round(per_second)} a second`}
+			{going && "."}
+			{going && adding && " More contacts are still being added."}
+			{going && later > 0 && " "}
+			{later > 0 &&
+				`${later.toLocaleString()} ${later === 1 ? "waits" : "wait"} to go later${next ? `, from ${formatDateTime(next)}` : ""}.`}
+		</p>
+	);
+}
+
 function Stats({ stats }: { stats: Data["stats"] }) {
 	const base = Math.max(stats.sent, 1);
 	const items = [
 		{ label: "Sent", n: stats.sent, of: stats.total },
 		{ label: "Delivered", n: stats.delivered, pct: stats.delivered / base },
-		{ label: "Opened", n: stats.opened, pct: stats.opened / base },
-		{ label: "Clicked", n: stats.clicked, pct: stats.clicked / base },
+		{ label: "Opened", n: stats.human_opened, pct: stats.human_opened / base },
+		{ label: "Clicked", n: stats.human_clicked, pct: stats.human_clicked / base },
 		{ label: "Bounced", n: stats.bounced, pct: stats.bounced / base },
 		{ label: "Unsubscribed", n: stats.unsubscribed, pct: stats.unsubscribed / base },
 	];
@@ -1417,8 +1516,9 @@ function Preview({ form, email }: { form: Form; email: string }) {
 			<InboxNotes html={form.html} />
 			<ContentChecks
 				subject={form.subject}
+				preview_text={form.preview_text}
 				html={form.html}
-				text={form.text}
+				text={form.text || null}
 				marketing
 			/>
 		</Card>
@@ -1940,6 +2040,7 @@ function Checklist({
 	}, [x.id]);
 	const findings = checkContent({
 		subject: x.subject,
+		preview_text: x.preview_text,
 		html: x.html,
 		text: x.text,
 		marketing: true,

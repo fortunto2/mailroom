@@ -1,12 +1,12 @@
 import { createFileRoute, Link, useRouter } from "@tanstack/react-router";
-import { ArrowRight, Check, ChevronRight, CircleHelp, Globe, Send } from "lucide-react";
-import { useState } from "react";
-import { toast } from "sonner";
+import { ArrowRight, ChevronRight, CircleHelp, Globe } from "lucide-react";
 import { z } from "zod";
 import { BrandFilter } from "@/components/brand-filter";
+import { HumanNote } from "@/components/human-note";
 import { DayBars, Delta, type Series, TrendChart } from "@/components/metric-charts";
 import { OrgAvatar } from "@/components/org-avatar";
 import { Page, PageHeader, TableCard } from "@/components/page";
+import { SetupChecklist, setupStandIn } from "@/components/setup-checklist";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import {
@@ -27,12 +27,12 @@ import {
 } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { getOverview, sendEmailFn } from "@/functions/emails";
-import { type EmailFilterValue, STATUS_INFO } from "@/lib/email-status";
-import { errorMessage } from "@/lib/errors";
+import { getOverview } from "@/functions/emails";
+import { type EmailFilterValue, FILTER_INFO, STATUS_INFO } from "@/lib/email-status";
 import { formatNumber, formatPercent } from "@/lib/format";
 import { usePendingSearch } from "@/lib/pending";
 import { PROVIDER_LABEL, type Provider } from "@/lib/providers";
+import { packSetup } from "@/lib/setup";
 import {
 	Ph,
 	PhBox,
@@ -86,14 +86,16 @@ function OverviewSketch() {
 		complained: 0,
 		opened: 4800,
 		clicked: 960,
+		human_opened: 3600,
+		human_clicked: 900,
 		failed: 20,
 		delayed: 10,
 		suppressed: 60,
 	};
 	const day = (i: number) =>
 		new Date(Date.now() - (days - 1 - i) * 86_400_000).toISOString().slice(0, 10);
-	// Where setup stood last time (sending ready 1, a domain 2, verified 4): the same card, or none.
-	const setup = rememberedRows("overview:setup", 7, 7);
+	// Where the checklist stood last time: the same card, or none.
+	const setup = setupStandIn(rememberedRows("overview:setup", 0, Number.MAX_SAFE_INTEGER));
 	return (
 		<Sketch
 			data={{
@@ -119,11 +121,8 @@ function OverviewSketch() {
 						complaint: "ok",
 					},
 				},
-				sending: { status: setup & 1 ? "ready" : "not_set_up" },
-				domains:
-					setup & 2
-						? [{ status: setup & 4 ? "verified" : "pending", name: "mail.example.com" }]
-						: [],
+				setup,
+				domains: [],
 				brands: sample(rememberedRows("overview:brands", 0), (i) => ({
 					id: `brand-${i}`,
 					name: "Brand",
@@ -134,7 +133,7 @@ function OverviewSketch() {
 					provider: pick(i, ["gmail", "outlook", "yahoo", "icloud", "other"]),
 					sent: 3000 - i * 500,
 					deliveryRate: 0.98,
-					openRate: 0.4,
+					humanOpenRate: 0.4,
 					bounceRate: 0.01,
 					bounce: "ok",
 				})),
@@ -161,6 +160,8 @@ function OverviewSketch() {
 
 type Data = Awaited<ReturnType<typeof getOverview>>;
 type Totals = Data["totals"];
+/** The emails only a machine opened (or clicked), of all of them. */
+const automatic = (all: number, people: number) => Math.max(0, all - people);
 type Day = Data["series"][number];
 
 /** SES's thresholds: it reviews the account at the first and may pause it at the second. */
@@ -210,8 +211,6 @@ function Overview() {
 	const router = useRouter();
 	const range = (v: number) => (v === 30 ? undefined : (v as 7 | 90));
 	const t = data.totals;
-	const setupDone =
-		data.sending?.status === "ready" && data.domains.some((d) => d.status === "verified");
 	/** The Emails list's search for a number on this page. */
 	const emails = (s: EmailsSearch): EmailsLink => ({
 		brand: data.brand ?? undefined,
@@ -227,14 +226,7 @@ function Overview() {
 		...new Set([...data.byDomain.map((d) => d.domain), ...data.domains.map((d) => d.name)]),
 	].sort();
 	const setupKnown = !pending.loading;
-	useRememberRows(
-		"overview:setup",
-		setupKnown
-			? (data.sending?.status === "ready" ? 1 : 0) +
-					(data.domains.length > 0 ? 2 : 0) +
-					(data.domains.some((d) => d.status === "verified") ? 4 : 0)
-			: undefined,
-	);
+	useRememberRows("overview:setup", setupKnown ? packSetup(data.setup) : undefined);
 	useRememberRows("overview:brands", data.brands.length);
 	useRememberRows(
 		"overview:providers",
@@ -253,7 +245,9 @@ function Overview() {
 				}
 				actions={
 					<>
+						{/* On phones the two filters share a line and the range gets its own. */}
 						<BrandFilter
+							className="max-sm:basis-[calc(50%-0.25rem)]"
 							brands={data.brands}
 							value={search.brand}
 							onChange={(brand) =>
@@ -275,7 +269,7 @@ function Overview() {
 							>
 								<SelectTrigger
 									aria-label="Sending domain"
-									className="flex-1 sm:w-52 sm:flex-none"
+									className="flex-1 max-sm:basis-[calc(50%-0.25rem)] sm:w-52 sm:flex-none"
 								>
 									<SelectValue />
 								</SelectTrigger>
@@ -297,6 +291,7 @@ function Overview() {
 						<ToggleGroup
 							type="single"
 							variant="outline"
+							className="max-sm:w-full"
 							value={String(days)}
 							onValueChange={(v) =>
 								v &&
@@ -310,6 +305,7 @@ function Overview() {
 								<ToggleGroupItem
 									key={v}
 									value={String(v)}
+									className="max-sm:flex-1"
 									// Hovering a range fetches it, so the click shows it at once.
 									onPointerEnter={() =>
 										void router
@@ -328,12 +324,7 @@ function Overview() {
 				}
 			/>
 			<SketchWhile loading={pending.loading}>
-				{!setupDone && (
-					<Setup
-						sending={data.sending?.status ?? "not_set_up"}
-						domains={data.domains}
-					/>
-				)}
+				{!data.setup.done && <SetupChecklist setup={data.setup} />}
 				<Trend
 					data={data}
 					days={days}
@@ -347,7 +338,7 @@ function Overview() {
 					}
 					onPick={(day, status) => open({ day, status })}
 				/>
-				<div className="grid gap-4 md:grid-cols-2">
+				<div className="grid grid-cols-1 gap-4 md:grid-cols-2">
 					<RateCard
 						title="Bounce rate"
 						info="Hard bounces over emails sent: the rate SES watches. Soft bounces (a full, down or refusing server) don't count toward it."
@@ -441,27 +432,35 @@ function Overview() {
 					/>
 					<RateCard
 						title="Open rate"
-						info="Delivered emails opened at least once. A lower bound: some apps block images, and Apple Mail can open emails on its own."
-						value={ratio(t.opened, t.delivered)}
-						before={ratio(data.previous.opened, data.previous.delivered)}
+						info="Delivered emails a person opened at least once. A lower bound: some apps block images, and Apple Mail's privacy protection hides who read it."
+						value={ratio(t.human_opened, t.delivered)}
+						before={ratio(data.previous.human_opened, data.previous.delivered)}
 						goodWhen="up"
 						digits={1}
 						series={[{ key: "opened", label: "Opened", color: "var(--chart-1)" }]}
 						base="delivered"
 						data={data.series.map((d) => ({
 							day: d.day,
-							opened: ratio(d.opened, d.delivered),
+							opened: ratio(d.human_opened, d.delivered),
 							delivered: d.delivered,
-							n_opened: d.opened,
+							n_opened: d.human_opened,
 						}))}
-						onPick={(day) => open({ day, status: "opened" })}
+						onPick={(day) => open({ day, status: "human_opened" })}
 						rows={[
 							{
 								label: "Opened",
 								color: "var(--chart-1)",
-								count: t.opened,
-								share: ratio(t.opened, t.delivered),
-								to: emails({ status: "opened" }),
+								count: t.human_opened,
+								share: ratio(t.human_opened, t.delivered),
+								to: emails({ status: "human_opened" }),
+							},
+							{
+								label: "Automatic only",
+								color: "var(--faint)",
+								count: automatic(t.opened, t.human_opened),
+								share: ratio(automatic(t.opened, t.human_opened), t.delivered),
+								to: emails({ status: "auto_opened" }),
+								hint: FILTER_INFO.auto_opened.description,
 							},
 							{
 								label: "Delivered",
@@ -475,40 +474,55 @@ function Overview() {
 					/>
 					<RateCard
 						title="Click rate"
-						info="Delivered emails with at least one link clicked. Needs click tracking on the domain."
-						value={ratio(t.clicked, t.delivered)}
-						before={ratio(data.previous.clicked, data.previous.delivered)}
+						info="Delivered emails where a person clicked at least one link. Needs click tracking on the domain."
+						value={ratio(t.human_clicked, t.delivered)}
+						before={ratio(data.previous.human_clicked, data.previous.delivered)}
 						goodWhen="up"
 						digits={1}
 						series={[{ key: "clicked", label: "Clicked", color: "var(--chart-6)" }]}
 						base="delivered"
 						data={data.series.map((d) => ({
 							day: d.day,
-							clicked: ratio(d.clicked, d.delivered),
+							clicked: ratio(d.human_clicked, d.delivered),
 							delivered: d.delivered,
-							n_clicked: d.clicked,
+							n_clicked: d.human_clicked,
 						}))}
-						onPick={(day) => open({ day, status: "clicked" })}
+						onPick={(day) => open({ day, status: "human_clicked" })}
 						rows={[
 							{
 								label: "Clicked",
 								color: "var(--chart-6)",
-								count: t.clicked,
-								share: ratio(t.clicked, t.delivered),
-								to: emails({ status: "clicked" }),
+								count: t.human_clicked,
+								share: ratio(t.human_clicked, t.delivered),
+								to: emails({ status: "human_clicked" }),
+							},
+							{
+								label: "Automatic only",
+								color: "var(--faint)",
+								count: automatic(t.clicked, t.human_clicked),
+								share: ratio(automatic(t.clicked, t.human_clicked), t.delivered),
+								to: emails({ status: "auto_clicked" }),
+								hint: FILTER_INFO.auto_clicked.description,
 							},
 							{
 								label: "Click-to-open",
 								color: "var(--chart-1)",
+								// Out of every opened email: Apple Mail hides the opens of people who click.
 								count: t.opened,
-								share: ratio(t.clicked, t.opened),
+								share: ratio(t.human_clicked, t.opened),
 								to: emails({ status: "opened" }),
+								hint: "Emails a person clicked, out of all that were opened, automatically or not: Apple Mail hides which of those were read.",
 								shareOf: "of opened clicked",
-								countLabel: "opened",
+								countLabel: "opened in all",
 							},
 						]}
 					/>
 				</div>
+				<HumanNote
+					stats={t}
+					from={days * 2}
+					className="px-1"
+				/>
 				<div className="grid gap-4 lg:grid-cols-2">
 					<NotDeliveredCard
 						totals={t}
@@ -603,24 +617,26 @@ function Trend({
 		{
 			key: "opened",
 			label: "Opened",
-			value: t.opened,
-			before: p.opened,
-			rate: t.delivered ? formatPercent(ratio(t.opened, t.delivered), 1) : null,
+			value: t.human_opened,
+			before: p.human_opened,
+			rate: t.delivered ? formatPercent(ratio(t.human_opened, t.delivered), 1) : null,
 			goodWhen: "neutral",
-			status: "opened",
-			of: (d) => d.opened,
-			sub: (d) => (d.delivered ? formatPercent(ratio(d.opened, d.delivered), 1) : undefined),
+			status: "human_opened",
+			of: (d) => d.human_opened,
+			sub: (d) =>
+				d.delivered ? formatPercent(ratio(d.human_opened, d.delivered), 1) : undefined,
 		},
 		{
 			key: "clicked",
 			label: "Clicked",
-			value: t.clicked,
-			before: p.clicked,
-			rate: t.delivered ? formatPercent(ratio(t.clicked, t.delivered), 1) : null,
+			value: t.human_clicked,
+			before: p.human_clicked,
+			rate: t.delivered ? formatPercent(ratio(t.human_clicked, t.delivered), 1) : null,
 			goodWhen: "neutral",
-			status: "clicked",
-			of: (d) => d.clicked,
-			sub: (d) => (d.delivered ? formatPercent(ratio(d.clicked, d.delivered), 1) : undefined),
+			status: "human_clicked",
+			of: (d) => d.human_clicked,
+			sub: (d) =>
+				d.delivered ? formatPercent(ratio(d.human_clicked, d.delivered), 1) : undefined,
 		},
 		{
 			key: "not_delivered",
@@ -864,7 +880,7 @@ function RateCard({
 							height={150}
 							format={(v) => formatPercent(v, digits)}
 							formatAxis={(v) => formatPercent(v, v < 0.01 ? 2 : 1)}
-							maxDomain={series.length ? undefined : 0}
+							fraction
 							sub={(row, key) => {
 								const n = Number(row[`n_${key}`]) || 0;
 								const whole = Number(row[base]) || 0;
@@ -1178,7 +1194,7 @@ function ProvidersCard({
 									<Ph>{formatPercent(p.deliveryRate, 1)}</Ph>
 								</span>
 								<span className="hidden text-right text-muted-foreground tabular-nums sm:block">
-									<Ph>{formatPercent(p.openRate, 1)}</Ph>
+									<Ph>{formatPercent(p.humanOpenRate, 1)}</Ph>
 								</span>
 								<span
 									className={cn(
@@ -1241,7 +1257,7 @@ function ByDomain({
 			key: "opened",
 			label: "Opened",
 			color: "var(--chart-1)",
-			value: (r) => ratio(r.opened, r.delivered),
+			value: (r) => ratio(r.human_opened, r.delivered),
 			digits: 1,
 			className: "hidden lg:table-cell",
 		},
@@ -1249,7 +1265,7 @@ function ByDomain({
 			key: "clicked",
 			label: "Clicked",
 			color: "var(--chart-6)",
-			value: (r) => ratio(r.clicked, r.delivered),
+			value: (r) => ratio(r.human_clicked, r.delivered),
 			digits: 1,
 			className: "hidden xl:table-cell",
 		},
@@ -1446,172 +1462,5 @@ function ByBrand({
 				</Table>
 			</TableCard>
 		</section>
-	);
-}
-
-function Setup({
-	sending,
-	domains,
-}: {
-	sending: string;
-	domains: { status: string; name?: string }[];
-}) {
-	const router = useRouter();
-	const [smokeBusy, setSmokeBusy] = useState(false);
-	const verifiedDomain = domains.find((d) => d.status === "verified" && d.name)?.name ?? null;
-	const sendSmokeTest = async () => {
-		if (!verifiedDomain) return;
-		setSmokeBusy(true);
-		try {
-			await sendEmailFn({
-				data: {
-					from: `test@${verifiedDomain}`,
-					to: "success@simulator.amazonses.com",
-					subject: "Mailroom smoke test",
-					text: "Sent from Mailroom's setup checklist to verify Amazon SES delivery.",
-				},
-			});
-			toast.success("Smoke test sent to Amazon SES simulator");
-			await router.invalidate();
-		} catch (error) {
-			toast.error(await errorMessage(error));
-		} finally {
-			setSmokeBusy(false);
-		}
-	};
-	const steps = [
-		{
-			done: sending === "ready",
-			label: "Set up sending",
-			hint: "Its own SES tenant, so its reputation stays its own.",
-			to: "/settings" as const,
-			action: "Set up",
-		},
-		{
-			done: domains.length > 0,
-			label: "Add a domain",
-			hint: "The one your emails come from, like mail.example.com.",
-			to: "/domains" as const,
-			action: "Add domain",
-		},
-		{
-			done: domains.some((d) => d.status === "verified"),
-			label: "Verify it",
-			hint: "Add its DNS records; SES checks them within minutes.",
-			to: "/domains" as const,
-			action: "See records",
-		},
-		{
-			done: false,
-			label: "Send your first email",
-			hint: verifiedDomain
-				? `Send a one-click smoke test from test@${verifiedDomain}, or create an API key.`
-				: "Create an API key and call the API, or use SMTP.",
-			to: "/api-keys" as const,
-			action: "Create key",
-			smoke: Boolean(verifiedDomain),
-		},
-	];
-	const next = steps.findIndex((s) => !s.done);
-	const done = steps.filter((s) => s.done).length;
-	return (
-		<Card>
-			<div className="flex items-center justify-between gap-4 px-5 pt-4 pb-3">
-				<div>
-					<h2 className="text-sm font-semibold">Get ready to send</h2>
-					<p className="text-sm text-muted-foreground">
-						<Ph>{done}</Ph> of {steps.length} done
-					</p>
-				</div>
-				<div className="flex w-28 gap-1">
-					{steps.map((s, i) => (
-						<span
-							key={i}
-							className={cn(
-								"h-1 flex-1 rounded-full",
-								s.done
-									? "bg-success"
-									: "bg-muted shadow-[inset_0_0_0_1px_var(--border)]",
-							)}
-						/>
-					))}
-				</div>
-			</div>
-			<ol className="border-t">
-				{steps.map((s, i) => (
-					<li
-						key={s.label}
-						className={cn(
-							"flex flex-wrap items-center gap-3.5 border-b border-border/70 px-5 py-3 last:border-0",
-							i === next && "bg-brand/[0.035]",
-						)}
-					>
-						<span
-							className={cn(
-								"flex size-5 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold tabular-nums",
-								s.done
-									? "bg-success text-white"
-									: i === next
-										? "bg-brand text-brand-foreground"
-										: "text-faint shadow-[inset_0_0_0_1px_var(--border-strong)]",
-							)}
-						>
-							{s.done ? (
-								<Check
-									className="size-3"
-									strokeWidth={3}
-								/>
-							) : (
-								i + 1
-							)}
-						</span>
-						<div className="min-w-44 flex-1">
-							<p
-								className={cn(
-									"text-sm font-medium",
-									s.done && "text-muted-foreground",
-								)}
-							>
-								{s.label}
-							</p>
-							{!s.done && <p className="text-sm text-muted-foreground">{s.hint}</p>}
-						</div>
-						<div className="flex flex-wrap items-center gap-2">
-							{"smoke" in s && s.smoke && !s.done && (
-								<Button
-									type="button"
-									size="sm"
-									disabled={smokeBusy}
-									onClick={() => void sendSmokeTest()}
-								>
-									<Send />
-									{smokeBusy ? "Sending…" : "Send smoke test"}
-								</Button>
-							)}
-							{i === next ? (
-								<Button
-									asChild
-									size="sm"
-									variant={"smoke" in s && s.smoke ? "outline" : "default"}
-								>
-									<Link to={s.to}>
-										{s.action}
-										<ArrowRight />
-									</Link>
-								</Button>
-							) : !s.done ? (
-								<Button
-									asChild
-									size="sm"
-									variant="ghost"
-								>
-									<Link to={s.to}>{s.action}</Link>
-								</Button>
-							) : null}
-						</div>
-					</li>
-				))}
-			</ol>
-		</Card>
 	);
 }

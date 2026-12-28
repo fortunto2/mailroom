@@ -1,14 +1,28 @@
 import { env } from "cloudflare:workers";
 import { eq } from "drizzle-orm";
 import { bareAddress, buildMime, encodeAddress, utf8Base64 } from "./aws/mime";
-import { NoAnswerError, SesError, sendRaw } from "./aws/ses";
+import { sendRaw } from "./aws/ses";
 import { db, schema } from "./db";
-import { aws, awsConfigured, cfg, isAdminEmail } from "./env";
+import { aws, awsConfigured, baseUrl, cfg, isAdminEmail, isLocalBaseUrl } from "./env";
 import { isFinal } from "./errors";
 import { SECRET_TAG, secretMark } from "./events";
 import { orgContext, tenantSends } from "./org";
 import { awsFor } from "./org-aws";
-import { createEmails } from "./send";
+import { createEmails, goesAgain } from "./send";
+import { mayHaveGone } from "./transports";
+
+/**
+ * Where the platform's own emails go: to people's inboxes, or, until there's a sender, only to
+ * the Worker's logs (the terminal, locally). The sign-in page says which.
+ */
+export function systemEmailGoesTo(): "inbox" | "logs" | "terminal" {
+	const c = cfg();
+	const cloudflare =
+		!!(env as unknown as { SYSTEM_EMAIL?: unknown }).SYSTEM_EMAIL && !!c.SYSTEM_FROM?.trim();
+	const ses = !!(c.SYSTEM_FROM_SES || c.SYSTEM_FROM)?.trim() && awsConfigured();
+	if (cloudflare || ses) return "inbox";
+	return isLocalBaseUrl(baseUrl()) ? "terminal" : "logs";
+}
 
 /**
  * The platform's own emails (sign-in codes, invitations, alerts). They go first through
@@ -36,6 +50,7 @@ export async function sendSystemEmail(m: {
 			return;
 		}
 		const safeText = m.text.replace(/([?&](?:token|code|secret)=)[^\s&]+/gi, "$1[REDACTED]");
+		// sentry.ts keeps lines that start like this out of Sentry: they can hold a sign-in code.
 		console.log(`[email to ${m.to}] ${m.subject}\n${safeText}`);
 		return;
 	}
@@ -62,9 +77,9 @@ export async function sendSystemEmail(m: {
 	if (owner && m.secret) {
 		// The organization may send through Resend or Postmark, with SES still in its sandbox.
 		const { sendViaExternalTransport } = await import("./transports");
-		const letter = { from, to: [m.to], subject: m.subject, text: m.text, html: m.html };
-		const id = crypto.randomUUID();
-		if (await sendViaExternalTransport(owner.organization_id, letter, { id })) return;
+		const { to, ...rest } = m;
+		const letter = { id: crypto.randomUUID(), from, to: [to], ...rest };
+		if (await sendViaExternalTransport(owner.organization_id, letter)) return;
 	}
 	await sendRaw(owner && m.secret ? await awsFor(owner.organization_id) : aws(), {
 		raw: utf8Base64(
@@ -94,8 +109,7 @@ export async function emailEach(
 	for (const address of new Set(to.map((a) => a.trim().toLowerCase())))
 		await once("system-email", `${key}:${await sha256Hex(address)}`, key, async () => {
 			await sendSystemEmail({ ...m, to: address }).catch((error) => {
-				const refused = error instanceof SesError && !error.transient && !error.credentials;
-				if (!refused && !isFinal(error) && !(error instanceof NoAnswerError)) throw error;
+				if (goesAgain(error) && !isFinal(error) && !mayHaveGone(error)) throw error;
 				console.error("system-email: not sent, and not tried again", key, error);
 			});
 			return { status: 200, body: null };

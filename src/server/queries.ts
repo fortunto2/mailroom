@@ -4,22 +4,32 @@ import {
 	asc,
 	desc,
 	eq,
+	gt,
 	gte,
 	inArray,
 	like,
 	lt,
+	lte,
 	or,
 	type SQL,
 	sql,
 } from "drizzle-orm";
 import { type EmailFilterValue, NOT_DELIVERED } from "../lib/email-status";
-import { maskedSearch } from "../lib/permissions";
+import { maskedStart } from "../lib/permissions";
 import { domainsOf, KNOWN_DOMAINS, type Provider } from "../lib/providers";
-import { chunk, db, schema } from "./db";
-import type { AttachmentInfo, EmailStatus } from "./db/schema";
+import { db, schema } from "./db";
+import type { EmailStatus } from "./db/schema";
+import { clickedByPerson, humanSums, openedByPerson } from "./human";
 import { dayRange, iso, lastDays } from "./time";
 
 /** Reads shared by the API and the dashboard. */
+
+// Whatever their case. Not LIKE: D1 refuses a pattern of over 50 bytes, so a pasted subject failed.
+export const contains = (column: unknown, words: string) =>
+	sql`instr(lower(${column}), lower(${words})) > 0`;
+/** Null (no condition) for no words. */
+export const startsWith = (column: unknown, words: string) =>
+	words ? sql`substr(lower(${column}), 1, length(${words})) = lower(${words})` : undefined;
 
 const e = schema.emails;
 
@@ -62,27 +72,50 @@ export interface EmailFilter {
 	days?: number | null;
 	/** Cursor: the last id of the previous page. */
 	after?: string | null;
+	/** Cursor: the first id of the page after it, to go back (without `after`). */
+	before?: string | null;
 	limit?: number;
 }
 
 export async function listEmails(scope: Scope, f: EmailFilter = {}, max = 100) {
+	const { query, limit, back } = await listQuery(scope, f, max);
+	const rows = await query;
+	const data = rows.slice(0, limit);
+	return { data: back ? data.reverse() : data, has_more: rows.length > limit };
+}
+
+/** The Emails list's statement (its page cursor looked up first). */
+export async function listQuery(scope: Scope, f: EmailFilter = {}, max = 100) {
 	const limit = Math.min(Math.max(f.limit ?? 50, 1), max);
 	const conds = emailConditions(scope, f);
-	if (f.after) {
+	const back = !f.after && !!f.before;
+	const from = f.after ?? f.before;
+	if (from) {
 		const cursor = await db
 			.select({ created_at: e.created_at })
 			.from(e)
-			.where(eq(e.id, f.after))
+			.where(eq(e.id, from))
 			.get();
+		const past = back ? gt : lt;
 		if (cursor)
+			// A range on created_at first, so the index starts at the cursor.
 			conds.push(
-				or(
-					lt(e.created_at, cursor.created_at),
-					and(eq(e.created_at, cursor.created_at), lt(e.id, f.after)),
-				) as never,
+				(back ? gte : lte)(e.created_at, cursor.created_at),
+				or(past(e.created_at, cursor.created_at), past(e.id, from)) as never,
 			);
 	}
-	const rows = await db
+	// Going back, the rows nearest the cursor come first; listEmails turns them round.
+	const order = back ? [asc(e.created_at), asc(e.id)] : [desc(e.created_at), desc(e.id)];
+	// A whole organization: each brand's newest page by its own index, then the newest of those.
+	// One condition over every brand would read and sort all of the organization's emails.
+	const where =
+		typeof scope === "string"
+			? and(...conds)
+			: sql`${e.id} IN (SELECT x.id FROM (SELECT ${scope.org} AS id UNION ALL SELECT organization_id FROM managed_organizations WHERE parent_id = ${scope.org}) AS b CROSS JOIN emails AS x WHERE x.rowid IN (SELECT emails.rowid FROM emails WHERE ${and(
+					sql`${e.organization_id} = b.id`,
+					...conds.slice(1),
+				)} ORDER BY ${sql.join(order, sql`, `)} LIMIT ${limit + 1}))`;
+	const query = db
 		.select({
 			id: e.id,
 			organization_id: e.organization_id,
@@ -104,15 +137,18 @@ export async function listEmails(scope: Scope, f: EmailFilter = {}, max = 100) {
 			tags: e.tags,
 			open_count: e.open_count,
 			click_count: e.click_count,
+			/** Of those, the ones a machine made (src/server/human.ts). */
+			auto_open_count: e.auto_open_count,
+			auto_click_count: e.auto_click_count,
 		})
 		.from(e)
-		.where(and(...conds))
-		.orderBy(desc(e.created_at), desc(e.id))
+		.where(where)
+		.orderBy(...order)
 		.limit(limit + 1);
-	return { data: rows.slice(0, limit), has_more: rows.length > limit };
+	return { query, limit, back };
 }
 
-/** The conditions a filter puts on the emails (all but the page cursor). */
+/** The conditions a filter puts on the emails (all but the page cursor); the first is the scope. */
 function emailConditions(scope: Scope, f: EmailFilter): SQL[] {
 	const conds = [inScope(e.organization_id, scope)];
 	if (f.status) conds.push(statusCondition(f.status));
@@ -136,8 +172,8 @@ function emailConditions(scope: Scope, f: EmailFilter): SQL[] {
 		else
 			conds.push(
 				or(
-					like(e.to, `%${q.replace(/[%_"]/g, "")}%`),
-					like(e.subject, `${(f.masked ? maskedSearch(q) : q).replace(/[%_]/g, "")}%`),
+					contains(e.to, q.replaceAll('"', "")),
+					startsWith(e.subject, f.masked ? maskedStart(q) : q),
 				) as never,
 			);
 	}
@@ -149,6 +185,10 @@ export const SUMMARY = [
 	"delivered",
 	"opened",
 	"clicked",
+	"human_opened",
+	"human_clicked",
+	"auto_opened",
+	"auto_clicked",
 	"not_delivered",
 	...NOT_DELIVERED,
 	"complained",
@@ -213,6 +253,12 @@ function statusCondition(status: EmailFilterValue | EmailStatus): SQL {
 	if (status === "not_delivered") return inArray(e.status, [...NOT_DELIVERED]);
 	if (status === "opened") return sql`${e.opened_at} IS NOT NULL`;
 	if (status === "clicked") return sql`${e.clicked_at} IS NOT NULL`;
+	if (status === "human_opened") return sql`${openedByPerson} IS NOT NULL`;
+	if (status === "human_clicked") return sql`${clickedByPerson} IS NOT NULL`;
+	if (status === "auto_opened")
+		return sql`(${e.opened_at} IS NOT NULL AND ${openedByPerson} IS NULL)`;
+	if (status === "auto_clicked")
+		return sql`(${e.clicked_at} IS NOT NULL AND ${clickedByPerson} IS NULL)`;
 	if (status === "firewall") return like(e.dropped, '%"firewall: %');
 	if (status === "unsubscribed") return like(e.dropped, '%"unsubscribed (%');
 	return eq(e.status, status);
@@ -226,9 +272,15 @@ function dayColumn(status: EmailFilterValue | EmailStatus | null | undefined): S
 		case "delivered":
 			return sql`COALESCE(${e.delivered_at}, ${e.created_at})`;
 		case "opened":
+		case "auto_opened":
 			return sql`${e.opened_at}`;
 		case "clicked":
+		case "auto_clicked":
 			return sql`${e.clicked_at}`;
+		case "human_opened":
+			return openedByPerson;
+		case "human_clicked":
+			return clickedByPerson;
 		case "bounced":
 			return sql`COALESCE(${e.bounced_at}, ${e.last_event_at}, ${e.created_at})`;
 		case "complained":
@@ -273,8 +325,12 @@ export interface Totals {
 	bounced: number;
 	soft_bounced: number;
 	complained: number;
+	/** Emails opened and clicked, by anyone or anything: what these always were. */
 	opened: number;
 	clicked: number;
+	/** The ones a person opened and clicked (src/server/human.ts). */
+	human_opened: number;
+	human_clicked: number;
 	failed: number;
 	delayed: number;
 	suppressed: number;
@@ -288,6 +344,8 @@ const ZERO: Totals = {
 	complained: 0,
 	opened: 0,
 	clicked: 0,
+	human_opened: 0,
+	human_clicked: 0,
 	failed: 0,
 	delayed: 0,
 	suppressed: 0,
@@ -344,6 +402,7 @@ export async function dailyStats(
 			complained: sql<number>`SUM(${s.complained})`,
 			opened: sql<number>`SUM(${s.opened})`,
 			clicked: sql<number>`SUM(${s.clicked})`,
+			...humanSums(s),
 			failed: sql<number>`SUM(${s.failed})`,
 			delayed: sql<number>`SUM(${s.delayed})`,
 			suppressed: sql<number>`SUM(${s.suppressed})`,
@@ -392,6 +451,7 @@ export async function statsByDomain(scope: Scope, days: number, now = Date.now()
 			complained: sql<number>`SUM(${d.complained})`,
 			opened: sql<number>`SUM(${d.opened})`,
 			clicked: sql<number>`SUM(${d.clicked})`,
+			...humanSums(d),
 			failed: sql<number>`SUM(${d.failed})`,
 			suppressed: sql<number>`SUM(${d.suppressed})`,
 		})
@@ -439,10 +499,13 @@ export async function listSuppressions(
 		reason?: SuppressionReason | null;
 		limit?: number;
 		offset?: number;
+		/** The address the last page ended at (instead of an offset). */
+		after?: string | null;
 	} = {},
 ) {
 	const sp = schema.suppressions;
 	const q = o.search?.trim().toLowerCase();
+	const [cursor] = o.after ? await suppressionsOf(scope, o.after) : [];
 	const rows = await db
 		.select()
 		.from(sp)
@@ -451,9 +514,18 @@ export async function listSuppressions(
 				inScope(sp.organization_id, scope),
 				o.reason ? eq(sp.reason, o.reason) : undefined,
 				q ? like(sp.address, `%${q.replace(/[%_]/g, "")}%`) : undefined,
+				cursor
+					? or(
+							lt(sp.created_at, cursor.created_at),
+							and(
+								eq(sp.created_at, cursor.created_at),
+								lt(sp.address, cursor.address),
+							),
+						)
+					: undefined,
 			),
 		)
-		.orderBy(desc(sp.created_at))
+		.orderBy(desc(sp.created_at), desc(sp.address))
 		.limit((o.limit ?? 100) + 1)
 		.offset(o.offset ?? 0);
 	return { data: rows.slice(0, o.limit ?? 100), has_more: rows.length > (o.limit ?? 100) };
@@ -500,6 +572,7 @@ export async function statsByProvider(scope: Scope, days: number, now = Date.now
 			bounced: sql<number>`SUM(${p.bounced})`,
 			complained: sql<number>`SUM(${p.complained})`,
 			opened: sql<number>`SUM(${p.opened})`,
+			human_opened: sql<number>`SUM(${p.opened} - ${p.auto_opened})`,
 		})
 		.from(p)
 		.where(and(inScope(p.organization_id, scope), gte(p.day, from)))
@@ -518,45 +591,12 @@ export async function statsByProvider(scope: Scope, days: number, now = Date.now
 				sent,
 				delivered: Number(r.delivered) || 0,
 				opened: Number(r.opened) || 0,
+				human_opened: Number(r.human_opened) || 0,
 				deliveryRate: rate(Number(r.delivered) || 0, sent),
 				openRate: rate(Number(r.opened) || 0, Number(r.delivered) || 0),
+				humanOpenRate: rate(Number(r.human_opened) || 0, Number(r.delivered) || 0),
 				...health(t),
 			};
 		})
 		.sort((a, b) => b.sent - a.sent);
-}
-
-/** An email's kept inline images as data: URLs by cid, for the dashboard's preview. */
-export async function inlineImagesOf(
-	organizationId: string,
-	attachments: AttachmentInfo[],
-): Promise<Record<string, string>> {
-	const wanted = attachments.filter((a) => a.content_id && a.image);
-	if (!wanted.length) return {};
-	const hashes = [...new Set(wanted.map((a) => a.image as string))];
-	const rows = [];
-	for (const part of chunk(hashes)) {
-		const found = await db
-			.select()
-			.from(schema.inlineImages)
-			.where(
-				and(
-					eq(schema.inlineImages.organization_id, organizationId),
-					inArray(schema.inlineImages.hash, part),
-				),
-			);
-		rows.push(...found);
-	}
-	const byHash = new Map(
-		rows.map((r) => [
-			r.hash,
-			`data:${r.content_type};base64,${Buffer.from(r.bytes as unknown as ArrayBuffer).toString("base64")}`,
-		]),
-	);
-	const out: Record<string, string> = {};
-	for (const a of wanted) {
-		const url = byHash.get(a.image as string);
-		if (url) out[(a.content_id as string).replace(/^<|>$/g, "")] = url;
-	}
-	return out;
 }

@@ -36,6 +36,19 @@ export class SesError extends Error {
 		);
 	}
 
+	/** The account's own limit, not the message: its rate per second or its day's quota. */
+	get throttled() {
+		return this.status === 429 || /TooManyRequests|Throttl/.test(this.type) || this.quota;
+	}
+
+	/** The day's quota is spent: nothing goes on this account until some of it frees up. */
+	get quota() {
+		return (
+			(this.status === 429 || /TooManyRequests|Throttl|LimitExceeded/.test(this.type)) &&
+			/daily|24 hour/i.test(this.message)
+		);
+	}
+
 	/**
 	 * A refusal of the account or a passing one (throttling, a pause, the day's quota, AWS
 	 * itself): the message may go later. Anything else is about this message.
@@ -82,6 +95,8 @@ export async function sesCall<T = Record<string, unknown>>(
 	path: string,
 	body?: unknown,
 	timeoutMs = 30_000,
+	/** Waits before a throttled call goes again, instead of the waits above. */
+	throttled?: () => Promise<void>,
 ): Promise<T> {
 	const url = new URL(`https://email.${aws.region}.amazonaws.com${path}`);
 	const payload = body === undefined ? "" : JSON.stringify(body);
@@ -122,11 +137,12 @@ export async function sesCall<T = Record<string, unknown>>(
 		const type = (res.headers.get("x-amzn-errortype") ?? "").split(":")[0] ?? "";
 		// The rate per second: wait and go again. The day's quota: no use waiting.
 		if (
-			(res.status === 429 || type === "TooManyRequestsException") &&
+			(res.status === 429 || /TooManyRequests|Throttl/.test(type)) &&
 			!/daily|24 hour/i.test(message) &&
 			wait !== undefined
 		) {
-			await sleep(wait + Math.random() * 200);
+			if (throttled) await throttled();
+			else await sleep(wait + Math.random() * 200);
 			continue;
 		}
 		throw new SesError(res.status, type, message);
@@ -154,10 +170,26 @@ export interface RawSend {
 	tags?: { name: string; value: string }[];
 }
 
-/** Sends one raw message; SES's message id. Fails fast at 20s, before typical 30s client timeouts. */
-export async function sendRaw(aws: AwsConfig, m: RawSend): Promise<string> {
+/** Sends one raw message; SES's message id. Fails fast at 20s, before typical 30s client timeouts: with a NoAnswerError, never to be tried again. `throttled`: how it waits when SES says it's too fast. */
+export async function sendRaw(
+	aws: AwsConfig,
+	m: RawSend,
+	throttled?: () => Promise<void>,
+): Promise<string> {
+	// Only what fails once SES is asked leaves a doubt: not signing, nor waiting for a turn.
+	const asking: typeof fetch = async (...request) => {
+		try {
+			const res = await (aws.fetcher ?? fetch)(...request);
+			const text = await res.text();
+			// Taken, and its answer cut short: that's no answer either.
+			if (res.ok) JSON.parse(text);
+			return new Response(text, res);
+		} catch (error) {
+			throw new NoAnswerError("SES", error);
+		}
+	};
 	const res = await sesCall<{ MessageId?: string }>(
-		aws,
+		{ ...aws, fetcher: asking },
 		"POST",
 		"/v2/email/outbound-emails",
 		{
@@ -175,9 +207,8 @@ export async function sendRaw(aws: AwsConfig, m: RawSend): Promise<string> {
 				: {}),
 		},
 		20_000,
-	).catch((error) => {
-		throw error instanceof SesError ? error : new NoAnswerError("SES", error);
-	});
+		throttled,
+	);
 	if (!res.MessageId) throw new NoAnswerError("SES");
 	return res.MessageId;
 }
@@ -189,6 +220,8 @@ export interface SesAccount {
 	SendingEnabled?: boolean;
 	EnforcementStatus?: string;
 	SendQuota?: { Max24HourSend?: number; MaxSendRate?: number; SentLast24Hours?: number };
+	/** The request for production access: PENDING, GRANTED, DENIED or FAILED. */
+	Details?: { ReviewDetails?: { Status?: string; CaseId?: string } };
 }
 
 export const getAccount = (aws: AwsConfig) => sesCall<SesAccount>(aws, "GET", "/v2/email/account");
@@ -235,6 +268,19 @@ export const putMailFrom = (aws: AwsConfig, domain: string, mailFrom: string) =>
 		MailFromDomain: mailFrom,
 		BehaviorOnMxFailure: "USE_DEFAULT_VALUE",
 	});
+
+/**
+ * Easy DKIM set up again: SES looks for the records anew after it gave up on them (72 hours).
+ * AWS doesn't document whether the tokens stay, so what it answers is what the domain has now.
+ * No NextSigningKeyLength: that would make a new key.
+ */
+export const restartDkim = (aws: AwsConfig, domain: string) =>
+	sesCall<{ DkimStatus?: string; DkimTokens?: string[] }>(
+		aws,
+		"PUT",
+		`/v2/email/identities/${enc(domain)}/dkim/signing`,
+		{ SigningAttributesOrigin: "AWS_SES" },
+	);
 
 // ── Configuration sets ─────────────────────────────────────────────────────
 

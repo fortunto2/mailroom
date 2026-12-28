@@ -1,4 +1,4 @@
-import { desc, eq, inArray } from "drizzle-orm";
+import { desc, eq } from "drizzle-orm";
 import { z } from "zod";
 import { checkContent } from "../../lib/content-check";
 import { EMAIL_FILTERS } from "../../lib/email-status";
@@ -8,15 +8,16 @@ import { maskDigits, maskHeaders } from "../../lib/roles";
 import { accessColumns, accessFromRow, roleJoin } from "../access";
 import { logAccess } from "../access-log";
 import { deleteKey } from "../api-keys";
+import { PEOPLE } from "../automation-stats";
 import {
 	automationRuns,
 	automationView,
+	changeAutomation,
 	createAutomation,
 	getAutomation,
 	listAutomations,
 	recordEvent,
 	simulateAutomation,
-	updateAutomation,
 } from "../automations";
 import {
 	brandIds,
@@ -31,6 +32,7 @@ import {
 import { broadcastReport } from "../broadcast-report";
 import {
 	audienceSize,
+	broadcastProgress,
 	broadcastStats,
 	broadcastView,
 	cancelBroadcast,
@@ -63,6 +65,7 @@ import { dmarcSummary } from "../dmarc-reports";
 import { baseUrl } from "../env";
 import { ApiError, notFound, validation } from "../errors";
 import { getFirewall, setFirewall } from "../firewall";
+import { personTimes } from "../human";
 import {
 	getReceived,
 	inboundAddresses,
@@ -76,7 +79,7 @@ import {
 	setUpReceiving,
 } from "../inbound";
 import { createRule, deleteRule, getRule, listRules, ruleView, updateRule } from "../inbound-rules";
-import { createInbox, inboxView, logInbox } from "../inboxes";
+import { createInbox, inboxView, logInbox, need } from "../inboxes";
 import { statsByStream, statsByTag, statsByTemplate, timeToInbox } from "../insights";
 import { lookupRecipient } from "../lookup";
 import { getNewsletter, webUrl } from "../newsletters";
@@ -131,6 +134,9 @@ import { createWebhook, deleteWebhook, updateWebhook } from "../webhook-admin";
 import { INBOX_EVENTS, replayFailed, sendTestEvent, WEBHOOK_EVENTS } from "../webhooks";
 import { INBOX_TOOLS, personActor } from "./inbox-tools";
 import {
+	assertNoCrlf,
+	assertNoCrlfList,
+	assertSafePublicUrl,
 	brand,
 	brandOf,
 	DESIGN_HELP,
@@ -138,6 +144,7 @@ import {
 	domainOf,
 	domainView,
 	logged,
+	maskHtml,
 	oneBrand,
 	orgAt,
 	organization,
@@ -155,6 +162,7 @@ import { LEAD_TOOLS } from "./tools-leads";
 import { NOTE_TOOLS } from "./tools-notes";
 import { PERSON_TOOLS } from "./tools-person";
 import { PLATFORM_TOOLS } from "./tools-platform";
+import { REPUTATION_TOOLS } from "./tools-reputation";
 import { SEARCH_TOOLS } from "./tools-search";
 import { SETTINGS_TOOLS } from "./tools-settings";
 import { SURVEY_TOOLS } from "./tools-surveys";
@@ -219,6 +227,7 @@ const TOOL_NEEDS: Record<string, Permission> = {
 	update_brand: "brands:edit",
 	update_unsubscribe_page: "brands:edit",
 	set_domain_receiving: "domains:manage",
+	set_inbound_address: "domains:manage",
 	set_up_sending: "domains:manage",
 	add_domain: "domains:manage",
 	delete_domain: "domains:manage",
@@ -264,8 +273,21 @@ function orgFor(ctx: McpContext, ref: unknown, need: "member" | "manage" | "supp
 }
 
 const events = z.array(z.enum(WEBHOOK_EVENTS)).optional();
+const skipStaleRetries = z
+	.boolean()
+	.optional()
+	.describe(
+		"Skip the retries of inbox.message.received that no longer matter: the team replied after the message, the conversation is resolved, or a newer message of it was delivered to this endpoint or is about to be. The first try is always made. Off by default.",
+	);
 
 /** Starting an email's design from one of Mailroom's ready-made designs. */
+/** The dashboard's warning before writing over a colleague's work, for an assistant. */
+const IF_UPDATED_AT = z
+	.string()
+	.optional()
+	.describe(
+		"The updated_at you last read: the change is refused, saying who changed it, if someone saved since. Leave it out to write over whatever is there",
+	);
 const STARTER_INPUT = {
 	starter: z
 		.string()
@@ -435,7 +457,7 @@ export const TOOLS: Tool[] = [
 		name: "get_stats",
 		title: "Sending stats",
 		description:
-			"An organization's daily counters (sent, delivered, bounced, complained, opened, clicked) and its bounce and complaint rates against SES's limits (review at 5% / 0.1%, pause at 10% / 0.5%).",
+			"An organization's daily counters (sent, delivered, bounced, complained, opened, clicked; human_opened and human_clicked are the ones people made; opened and clicked also hold automatic ones (Apple Mail loading images, security scanners)) and its bounce and complaint rates against SES's limits (review at 5% / 0.1%, pause at 10% / 0.5%).",
 		input: { organization, brand, days: z.number().int().min(1).max(90).optional() },
 		readOnly: true,
 		run: async (a, ctx) => {
@@ -458,7 +480,7 @@ export const TOOLS: Tool[] = [
 		name: "get_insights",
 		title: "Insights",
 		description:
-			"How each kind of email does over the last days: transactional and marketing domains apart, each template and each tag (sent, delivered, bounce, complaint, open and click rates), and time to inbox (seconds from SES to the recipient's server: typical, 1 in 10, 1 in 100) per mailbox provider, and Gmail Postmaster Tools per sending domain (Gmail's spam rate, DMARC/TLS rates, bulk-sender compliance) when connected.",
+			"How each kind of email does over the last days: transactional and marketing domains apart, each template and each tag (sent, delivered, bounce, complaint, open and click rates; humanOpenRate and humanClickRate leave out automatic opens and clicks, so use those), and time to inbox (seconds from SES to the recipient's server: typical, 1 in 10, 1 in 100) per mailbox provider, and Gmail Postmaster Tools per sending domain (Gmail's spam rate, DMARC/TLS rates, bulk-sender compliance) when connected.",
 		input: { organization, brand, days: z.number().int().min(1).max(90).optional() },
 		readOnly: true,
 		run: async (a, ctx) => {
@@ -569,7 +591,12 @@ export const TOOLS: Tool[] = [
 		input: {
 			organization,
 			brand,
-			status: z.enum(EMAIL_FILTERS).optional(),
+			status: z
+				.enum(EMAIL_FILTERS)
+				.optional()
+				.describe(
+					"human_opened / human_clicked: by a person; auto_opened / auto_clicked: only by a machine; opened / clicked: any",
+				),
 			day: z
 				.string()
 				.regex(/^\d{4}-\d{2}-\d{2}$/)
@@ -610,7 +637,7 @@ export const TOOLS: Tool[] = [
 		name: "get_email",
 		title: "Get an email",
 		description:
-			"One email with its timeline (sent, delivered, opened, bounced…). content: true adds its text, HTML, headers and attachments' names while Mailroom still keeps its body.",
+			"One email with its timeline (sent, delivered, opened, bounced…; each open and click says its actor, person, automatic or unknown, and why). content: true adds its text, HTML, headers and attachments' names while Mailroom still keeps its body.",
 		input: { organization, id: z.string(), content: z.boolean().optional() },
 		readOnly: true,
 		run: async (a, ctx) => {
@@ -627,11 +654,10 @@ export const TOOLS: Tool[] = [
 				content = {
 					kept: !!stored,
 					text: org.masked && text ? maskDigits(text) : text,
-					html:
-						org.masked && html
-							? html.replace(/>([^<]+)</g, (_, t: string) => `>${maskDigits(t)}<`)
-							: html,
-					headers: stored?.content.headers ?? null,
+					html: org.masked && html ? maskHtml(html) : html,
+					headers: org.masked
+						? maskHeaders(stored?.content.headers ?? null)
+						: (stored?.content.headers ?? null),
 					attachments: (stored?.attachments ?? []).map((x) => ({
 						filename: x.filename,
 						size: x.size,
@@ -640,13 +666,20 @@ export const TOOLS: Tool[] = [
 			}
 			return {
 				...rest,
-				...(org.masked ? { subject: maskDigits(row.subject) } : {}),
+				...personTimes(row),
+				...(org.masked
+					? {
+							subject: maskDigits(row.subject),
+							error: rest.error ? maskDigits(rest.error) : rest.error,
+						}
+					: {}),
 				...(content ? { content } : {}),
 				events: evs.map((e) => ({
 					type: e.type,
 					at: e.at,
 					recipient: e.recipient,
 					data: e.data,
+					...(e.actor ? { actor: e.actor, actor_reason: e.actor_reason } : {}),
 				})),
 			};
 		},
@@ -704,9 +737,7 @@ export const TOOLS: Tool[] = [
 				headers: maskHeaders(v.headers),
 				subject: maskDigits(v.subject),
 				text: v.text ? maskDigits(v.text) : v.text,
-				html: v.html
-					? v.html.replace(/>([^<]+)</g, (_, t: string) => `>${maskDigits(t)}<`)
-					: v.html,
+				html: v.html ? maskHtml(v.html) : v.html,
 			};
 		},
 	},
@@ -721,9 +752,9 @@ export const TOOLS: Tool[] = [
 			const org = orgFor(ctx, a.organization);
 			const row = await getReceived({ org: org.id }, a.id as string);
 			if (!row) throw notFound("Email");
-			return testReport({
+			const report = await testReport({
 				from: row.from,
-				subject: row.subject,
+				subject: org.masked ? maskDigits(row.subject) : row.subject,
 				verdicts: {
 					spam: row.spam,
 					virus: row.virus,
@@ -733,6 +764,15 @@ export const TOOLS: Tool[] = [
 				},
 				parsed: await parsedMessage(row).catch(() => null),
 			});
+			if (!org.masked) return report;
+			return {
+				...report,
+				checks: report.checks.map((c) => ({
+					...c,
+					title: maskDigits(c.title),
+					detail: maskDigits(c.detail),
+				})),
+			};
 		},
 	},
 	{
@@ -820,7 +860,9 @@ export const TOOLS: Tool[] = [
 			scheduled_at: z
 				.string()
 				.optional()
-				.describe("ISO 8601, up to 30 days ahead; cancel_email cancels it before then"),
+				.describe(
+					'ISO 8601, or a phrase like "tomorrow at 9am ET" (UTC when it names no zone), up to 30 days ahead; cancel_email cancels it before then',
+				),
 			tags: z
 				.array(z.object({ name: z.string(), value: z.string() }))
 				.max(40)
@@ -857,10 +899,35 @@ export const TOOLS: Tool[] = [
 				.describe(
 					"An id of yours (e.g. a customer's id): adds a one-click unsubscribe link and skips addresses that left this group",
 				),
+			topic_id: z
+				.string()
+				.optional()
+				.describe(
+					"A topic's id: skips whoever opted out of it, and the unsubscribe link opts out of it. Not with unsubscribe_group",
+				),
 		},
 		openWorld: true,
 		run: async (a, ctx) => {
 			const org = orgFor(ctx, a.organization, "manage");
+			assertNoCrlf(a.from, "from");
+			assertNoCrlf(a.subject, "subject");
+			assertNoCrlf(a.reply_to, "reply_to");
+			assertNoCrlfList(a.to, "to");
+			assertNoCrlfList(a.cc, "cc");
+			assertNoCrlfList(a.bcc, "bcc");
+			if (a.headers && typeof a.headers === "object") {
+				for (const [k, v] of Object.entries(a.headers as Record<string, string>)) {
+					assertNoCrlf(k, "headers");
+					assertNoCrlf(v, `headers.${k}`);
+				}
+			}
+			if (Array.isArray(a.attachments)) {
+				for (const att of a.attachments as { path?: string }[]) {
+					if (typeof att?.path === "string" && att.path.trim()) {
+						assertSafePublicUrl(att.path, "attachments.path");
+					}
+				}
+			}
 			const input = parseSend(
 				await applyTemplate(org.id, {
 					from: a.from,
@@ -877,6 +944,7 @@ export const TOOLS: Tool[] = [
 					sandbox: a.sandbox,
 					reply_to: a.reply_to,
 					unsubscribe_group: a.unsubscribe_group,
+					topic_id: a.topic_id,
 					brand: a.brand,
 					...(a.template ? { template: { id: a.template, variables: a.variables } } : {}),
 				}),
@@ -1096,7 +1164,7 @@ export const TOOLS: Tool[] = [
 		name: "list_api_keys",
 		title: "List API keys",
 		description:
-			"The organization's API keys (names, permission, last use). Never their values.",
+			"The organization's API keys (names, permission, last use, and whether each is a test key, whose emails reach nobody). Never their values.",
 		input: { organization },
 		readOnly: true,
 		run: async (a, ctx) => {
@@ -1109,6 +1177,7 @@ export const TOOLS: Tool[] = [
 					start: k.start,
 					permission: k.permission,
 					domain_id: k.domain_id,
+					test: k.test,
 					created_at: k.created_at,
 					last_used_at: k.last_used_at,
 				})
@@ -1144,6 +1213,7 @@ export const TOOLS: Tool[] = [
 					url: w.url,
 					events: w.events,
 					enabled: w.enabled,
+					skip_stale_retries: w.skip_stale_retries,
 					created_at: w.created_at,
 				})
 				.from(w)
@@ -1160,15 +1230,18 @@ export const TOOLS: Tool[] = [
 			url: z.string(),
 			events,
 			inbox_id: z.string().optional().describe("An agent inbox's id (list_inboxes)."),
+			skip_stale_retries: skipStaleRetries,
 		},
 		run: async (a, ctx) => {
 			const org = orgFor(ctx, a.organization, "manage");
+			assertSafePublicUrl(a.url as string, "url", { httpsOnly: true });
 			const { secret: _secret, ...hook } = await createWebhook(org.id, {
 				url: a.url,
 				events:
 					(a.events as string[] | undefined) ??
 					(a.inbox_id ? [...INBOX_EVENTS] : [...WEBHOOK_EVENTS]),
 				inbox_id: a.inbox_id ?? null,
+				skip_stale_retries: a.skip_stale_retries,
 			});
 			return hook;
 		},
@@ -1177,20 +1250,27 @@ export const TOOLS: Tool[] = [
 		name: "update_webhook",
 		title: "Update a webhook",
 		description:
-			"Changes a webhook endpoint's events, URL or on/off switch. Its signing secret stays the same (and isn't returned).",
+			"Changes a webhook endpoint's events, URL, on/off switch or whether it skips stale retries. Its signing secret stays the same (and isn't returned).",
 		input: {
 			organization,
 			id: z.string(),
 			url: z.string().optional(),
 			events,
 			enabled: z.boolean().optional(),
+			skip_stale_retries: skipStaleRetries,
 		},
 		run: async (a, ctx) => {
 			const org = orgFor(ctx, a.organization, "manage");
+			if (typeof a.url === "string") {
+				assertSafePublicUrl(a.url, "url", { httpsOnly: true });
+			}
 			return updateWebhook(org.id, a.id as string, {
 				...(a.url !== undefined ? { url: a.url } : {}),
 				...(a.events !== undefined ? { events: a.events } : {}),
 				...(a.enabled !== undefined ? { enabled: a.enabled } : {}),
+				...(a.skip_stale_retries !== undefined
+					? { skip_stale_retries: a.skip_stale_retries }
+					: {}),
 			});
 		},
 	},
@@ -1406,7 +1486,7 @@ export const TOOLS: Tool[] = [
 		name: "replay_failed_webhooks",
 		title: "Replay failed webhook deliveries",
 		description:
-			"Sends again every delivery an endpoint gave up on in the last 7 days (after it was fixed).",
+			"Sends again every delivery an endpoint gave up on in the last 7 days (after it was fixed). Not the skipped ones: replay_webhook_delivery sends one of those.",
 		input: { organization, id: z.string() },
 		run: async (a, ctx) => {
 			const org = orgFor(ctx, a.organization, "manage");
@@ -1476,6 +1556,7 @@ export const TOOLS: Tool[] = [
 				)
 				.optional(),
 			publish: z.boolean().optional(),
+			if_updated_at: IF_UPDATED_AT,
 		},
 		run: async (a, ctx) => {
 			const org = orgFor(ctx, a.organization, "manage");
@@ -1508,7 +1589,7 @@ export const TOOLS: Tool[] = [
 				userId: ctx.userId,
 				snapshot: snapshotOf({ ...t.draft, design: t.draft.design ?? null }),
 			});
-			if (publish) t = await publishTemplate(org.id, t.id);
+			if (publish) t = await publishTemplate(org.id, t.id, Date.now(), t.updated_at);
 			await logged(
 				ctx,
 				org,
@@ -1699,7 +1780,7 @@ export const TOOLS: Tool[] = [
 		name: "get_broadcast",
 		title: "Get a broadcast",
 		description:
-			"One broadcast with its content (html, text and its block design when made in the editor) and what happened to its emails (sent, delivered, opened, clicked, bounced, unsubscribed); before it goes, its audience size (and held_out: about how many quiet mode and the frequency cap leave out); once sent, its report (clicks per link, by provider), A/B variants, poll results, how many didn't open (a resend's audience), the replies it got (each a conversation tagged \"broadcast reply\"), the revenue credited to it and its web version; and whether it needs and has approval.",
+			"One broadcast with its content (html, text and its block design when made in the editor) and what happened to its emails (sent, delivered, opened, clicked, bounced, unsubscribed; human_opened and human_clicked are the ones people made; opened and clicked also hold automatic ones (Apple Mail loading images, security scanners)); while it's going, how many are left, how fast and about how long (progress); before it goes, its audience size (and held_out: about how many quiet mode and the frequency cap leave out); once sent, its report (clicks per link, by provider), A/B variants, poll results, how many didn't open (a resend's audience), the replies it got (each a conversation tagged \"broadcast reply\"), the revenue credited to it and its web version; and whether it needs and has approval.",
 		input: { organization, broadcast: z.string().describe("Its id") },
 		readOnly: true,
 		run: async (a, ctx) => {
@@ -1723,6 +1804,7 @@ export const TOOLS: Tool[] = [
 			return {
 				...broadcastView(x),
 				stats,
+				progress: stats.queued ? await broadcastProgress(x.id) : undefined,
 				audience,
 				held_out:
 					!went && x.segment_id
@@ -1739,7 +1821,19 @@ export const TOOLS: Tool[] = [
 				polls,
 				did_not_open: nonOpeners,
 				replies: went
-					? await import("../conversations").then((m) => m.broadcastReplies(x.id))
+					? await import("../conversations").then(async (m) => {
+							const r = await m.broadcastReplies(x.id);
+							if (!org.masked) return r;
+							return {
+								count: r.count,
+								latest: r.latest.map((l) => ({
+									...l,
+									from: maskDigits(l.from),
+									subject: maskDigits(l.subject),
+									snippet: l.snippet ? maskDigits(l.snippet) : l.snippet,
+								})),
+							};
+						})
 					: undefined,
 				revenue: went
 					? await import("../revenue").then((m) => m.revenueOf("broadcast", x.id))
@@ -1785,6 +1879,7 @@ export const TOOLS: Tool[] = [
 				.nullable()
 				.optional()
 				.describe("A draft's day on the content calendar (YYYY-MM-DD); null takes it off"),
+			if_updated_at: IF_UPDATED_AT,
 		},
 		run: async (a, ctx) => {
 			const org = orgFor(ctx, a.organization, "manage");
@@ -1931,7 +2026,7 @@ export const TOOLS: Tool[] = [
 		name: "get_automation",
 		title: "Get an automation",
 		description:
-			"One automation with how many runs are active, done, exited or failed, the latest runs, and the revenue credited to its emails (each currency apart).",
+			"One automation with how many runs are active, done, exited or failed, the latest runs, and the revenue credited to its emails (each currency apart). Each step has an id (get_automation_stats and list_automation_people name steps by it). `draft`: changes someone is making that aren't published; contacts still get the trigger and steps beside it.",
 		input: { organization, automation: z.string() },
 		readOnly: true,
 		run: async (a, ctx) => {
@@ -1949,7 +2044,7 @@ export const TOOLS: Tool[] = [
 		name: "save_automation",
 		title: "Create or change an automation",
 		description:
-			"Creates an automation (no `automation`) or changes one. trigger: { type: contact.created, segment_id? } | { type: segment.joined, segment_id } | { type: event, event } (Mailroom's own: poll.answered, referral.milestone…) | { type: email.opened, broadcast_id? } | { type: email.clicked, broadcast_id?, link? } | { type: form.submitted, form_id? } | { type: unsubscribed } | { type: topic.changed, topic_id, value: opt_in|opt_out } | { type: property.changed, key, equals? } | { type: date, key (a date property), offset_days (-365..365: before or after), yearly } | { type: inactive, days (no open or click for that long) } | { type: conversation.opened, inbox_id?, channel?: email|chat } | { type: conversation.resolved, inbox_id? } | { type: conversation.rated, op: at_most|at_least, rating 1-5 }. steps, in order: { type: wait, minutes|hours|days } | { type: send, template_id, from?, subject?, variables? } | { type: email, from, subject, body } (written here, no template) | { type: segment, action: add|remove, segment_id } | { type: property, key, value } | { type: score, key, add } | { type: topic, topic_id, value } | { type: newsletter, newsletter_id, action: subscribe|remove } | { type: notify, to: team members' emails, message } | { type: conversation, action: tag|priority|assign|resolve, value? (a tag; urgent|high|normal|low; a user id) } on their latest open conversation | { type: webhook, url (https) } | { type: condition, segment_id? | property + equals? | engaged: opened|clicked, no?: steps } | { type: wait_event, event, minutes|hours|days (at most), no?: steps } (goes on when they do it; on time out the `no` steps) | { type: split, percent, no?: steps } (percent go on, the rest take `no`). Without `no` steps, a step that doesn't hold ends the run. goal_event: when the contact does it, their run ends as reached (counted as a conversion). status: draft, active or paused. Emails use the contact's values and {{{event.<key>}}} from the event's data.",
+			"Creates an automation (no `automation`) or changes one, at once even when it's on: people under way go on with the new steps. To prepare changes to one that's on without touching it, pass as_draft: true (kept apart, as the dashboard keeps an unfinished edit), then draft: publish makes them live or draft: discard drops them. Send each step back with its `id` so its numbers stay with it; new steps go without one. check_automation says what's wrong before turning it on. trigger: { type: contact.created, segment_id? } | { type: segment.joined, segment_id } | { type: event, event } (Mailroom's own: poll.answered, referral.milestone…) | { type: email.opened, broadcast_id? } | { type: email.clicked, broadcast_id?, link? } | { type: form.submitted, form_id? } | { type: unsubscribed } | { type: topic.changed, topic_id, value: opt_in|opt_out } | { type: property.changed, key, equals? } | { type: date, key (a date property), offset_days (-365..365: before or after), yearly } | { type: inactive, days (no open or click for that long) } | { type: conversation.opened, inbox_id?, channel?: email|chat } | { type: conversation.resolved, inbox_id? } | { type: conversation.rated, op: at_most|at_least, rating 1-5 }. steps, in order: { type: wait, minutes|hours|days } | { type: send, template_id, from?, subject?, variables? } | { type: email, from, subject, body } (written here, no template) | { type: segment, action: add|remove, segment_id } | { type: property, key, value } | { type: score, key, add } | { type: topic, topic_id, value } | { type: newsletter, newsletter_id, action: subscribe|remove } | { type: notify, to: team members' emails, message } | { type: conversation, action: tag|priority|assign|resolve, value? (a tag; urgent|high|normal|low; a user id) } on their latest open conversation | { type: webhook, url (https) } | { type: condition, segment_id? | property + equals? | engaged: opened|clicked, no?: steps } | { type: wait_event, event, minutes|hours|days (at most), no?: steps } (goes on when they do it; on time out the `no` steps) | { type: split, percent, no?: steps } (percent go on, the rest take `no`). Without `no` steps, a step that doesn't hold ends the run. goal_event: when the contact does it, their run ends as reached (counted as a conversion). status: draft, active or paused. Emails use the contact's values and {{{event.<key>}}} from the event's data.",
 		input: {
 			organization,
 			brand: oneBrand,
@@ -1963,17 +2058,38 @@ export const TOOLS: Tool[] = [
 			/** New ones only: start from a recipe (welcome, welcome_ab, abandoned, nurture,
 			 * birthday, winback, review, unhappy, followup); other fields given override it. */
 			recipe: z.string().optional(),
+			as_draft: z
+				.boolean()
+				.optional()
+				.describe("Keep these changes apart instead of making them live"),
+			draft: z
+				.enum(["publish", "discard"])
+				.optional()
+				.describe("What to do with the changes kept apart"),
+			if_updated_at: z
+				.string()
+				.optional()
+				.describe("The updated_at you last read: refused if someone changed it since"),
 		},
 		run: async (a, ctx) => {
 			const org = orgFor(ctx, a.organization, "manage");
-			const { organization: _o, brand: b, automation: id, recipe, ...fields } = a;
+			const {
+				organization: _o,
+				brand: b,
+				automation: id,
+				recipe,
+				as_draft: asDraft,
+				draft,
+				...fields
+			} = a;
 			// Turning one on or off is its own permission.
 			if (fields.status === "active" || fields.status === "paused")
 				requires(org, "automations:activate");
 			if (id) {
 				const x = await getAutomation(await brandIds(org.id), id as string);
-				const row = await updateAutomation(x.organization_id, x.id, fields);
-				await logged(ctx, org, "automation.edited", {
+				const row = await changeAutomation(x, fields, { asDraft, draft });
+				const action = asDraft || draft === "discard" ? "edited" : "published";
+				await logged(ctx, org, `automation.${action}`, {
 					type: "automation",
 					id: row.id,
 					name: row.name,
@@ -2004,6 +2120,88 @@ export const TOOLS: Tool[] = [
 				name: row.name,
 			});
 			return automationView(row);
+		},
+	},
+	{
+		name: "check_automation",
+		title: "Check an automation before turning it on",
+		description:
+			"What's wrong with an automation, with its unpublished changes if it has any. `errors` stop it from being turned on (an email with no subject or From, a From on a domain that isn't verified, a template, segment, topic or newsletter that was deleted, a wait of zero, steps removed or moved while people are part-way through); warnings don't (a path nobody can take, a wait with nothing after it). Each problem names its step (step_id, path) and says what to do. ok: nothing stops it.",
+		input: { organization, automation: z.string() },
+		readOnly: true,
+		run: async (a, ctx) => {
+			const org = orgFor(ctx, a.organization);
+			const { checkAutomation } = await import("../automation-check");
+			return checkAutomation(
+				await getAutomation(await brandIds(org.id), a.automation as string),
+			);
+		},
+	},
+	{
+		name: "get_automation_stats",
+		title: "An automation's numbers, step by step",
+		description:
+			"For each step (by id, with its path and type): entered (who reached it), waiting (there now), went_on (on a branching step, its yes side), went_no (its no side), left and why (goal, unsubscribed, failed, exited, canceled, deleted), and skipped (no email: quiet mode or a pause). For steps that send: sent, delivered, opened, clicked, bounced, unsubscribed and revenue (purchases credited to that email, each currency apart). `runs`: started, active, finished, left and goal for the whole automation. from and to (days, YYYY-MM-DD, both included): who reached each step in those days and what they did since; waiting is always everyone there now. counted_since: steps aren't counted before then. Opens and clicks go back emails_kept_days days.",
+		input: {
+			organization,
+			automation: z.string(),
+			from: z.string().optional(),
+			to: z.string().optional(),
+		},
+		readOnly: true,
+		run: async (a, ctx) => {
+			const org = orgFor(ctx, a.organization);
+			const { automationStats } = await import("../automation-stats");
+			return automationStats(
+				await getAutomation(await brandIds(org.id), a.automation as string),
+				{ from: a.from as string | undefined, to: a.to as string | undefined },
+			);
+		},
+	},
+	{
+		name: "list_automation_people",
+		title: "The people behind an automation's number",
+		description:
+			"Who a number of get_automation_stats counts, latest first, 50 at a time: `step` (a step's id; leave it out for the whole automation) and `of`: entered (or started), waiting, went_on (or finished), went_no, left, dropped (left without reaching the goal), skipped, goal, unsubscribed, failed, exited, canceled, deleted; for a step that sends: sent, delivered, opened, clicked, bounced, opted_out (unsubscribed from that email), bought. Each has their run_id (get_automation_run shows their path), contact and when they got there. Page with `before` (the `next` of the last page).",
+		input: {
+			organization,
+			automation: z.string(),
+			step: z.string().optional(),
+			of: z.enum(PEOPLE),
+			from: z.string().optional(),
+			to: z.string().optional(),
+			before: z.string().optional(),
+		},
+		readOnly: true,
+		run: async (a, ctx) => {
+			const org = orgFor(ctx, a.organization);
+			const { automationPeople } = await import("../automation-stats");
+			return automationPeople(
+				await getAutomation(await brandIds(org.id), a.automation as string),
+				{
+					step: a.step as string | undefined,
+					of: a.of as (typeof PEOPLE)[number],
+					from: a.from as string | undefined,
+					to: a.to as string | undefined,
+					before: a.before as string | undefined,
+				},
+			);
+		},
+	},
+	{
+		name: "get_automation_run",
+		title: "One person's path through an automation",
+		description:
+			"A run step by step: each step the person reached with when they got there, when they left and how (on, no, goal, unsubscribed, failed, exited, canceled), and the email it sent with its opens and clicks. partial: their first steps came before Mailroom kept them.",
+		input: { organization, automation: z.string(), run: z.string() },
+		readOnly: true,
+		run: async (a, ctx) => {
+			const org = orgFor(ctx, a.organization);
+			const { runPath } = await import("../automation-stats");
+			return runPath(
+				await getAutomation(await brandIds(org.id), a.automation as string),
+				a.run as string,
+			);
 		},
 	},
 	{
@@ -2114,11 +2312,18 @@ export const TOOLS: Tool[] = [
 		name: "check_deliverability",
 		title: "Check deliverability",
 		description:
-			"Checks a domain's DNS against what SES needs (DKIM, MAIL FROM, receiving MX, DMARC) and the domain blocklists, now; and/or an email's content (subject, html, text, marketing) for what inboxes hold against it (Gmail clipping, all-caps subject, image-only, URL shorteners…).",
+			"Checks a domain's DNS against what SES needs (DKIM, MAIL FROM, receiving MX, DMARC) and the domain blocklists, now; and/or an email's content (directly with subject, preview_text, html, text, marketing, or for a saved broadcast by id) for deliverability, merge-tag syntax/fallbacks, Outlook/Gmail HTML/CSS hazards (SVG, data:image/ URIs, flexbox/grid, unsafe URIs, embeds), dark-mode/accessibility, and Gmail clipping.",
 		input: {
 			organization,
 			domain: z.string().optional().describe("A domain's name or id"),
+			broadcast: z
+				.string()
+				.optional()
+				.describe(
+					"A saved broadcast's id to audit its subject, preview text, html and text",
+				),
 			subject: z.string().optional(),
+			preview_text: z.string().optional(),
 			html: z.string().optional(),
 			text: z.string().optional(),
 			marketing: z.boolean().optional(),
@@ -2128,26 +2333,40 @@ export const TOOLS: Tool[] = [
 			const org = orgFor(ctx, a.organization);
 			const out: Record<string, unknown> = {};
 			if (a.domain) {
-				const ids = await brandIds(org.id);
-				const d = (
-					await db
-						.select()
-						.from(schema.domains)
-						.where(inArray(schema.domains.organization_id, ids))
-				).find((x) => x.id === a.domain || x.name === String(a.domain).toLowerCase());
-				if (!d) throw notFound("Domain");
+				const d = await domainOf(org.id, a.domain as string);
 				out.domain = {
 					name: d.name,
 					...healthView(await checkDomainHealth(d, { notify: false })),
 				};
 			}
-			if (a.subject !== undefined || a.html !== undefined || a.text !== undefined)
-				out.content = checkContent({
+			if (a.broadcast) {
+				const x = await getBroadcast(await brandIds(org.id), a.broadcast as string);
+				const findings = checkContent({
+					subject: x.subject,
+					preview_text: x.preview_text,
+					html: x.html,
+					text: x.text,
+					marketing: true,
+				});
+				out.broadcast = x.id;
+				out.content = findings;
+				out.content_ok = !findings.some((f) => f.level === "warning");
+			} else if (
+				a.subject !== undefined ||
+				a.preview_text !== undefined ||
+				a.html !== undefined ||
+				a.text !== undefined
+			) {
+				const findings = checkContent({
 					subject: (a.subject as string) ?? "",
+					preview_text: a.preview_text as string | undefined,
 					html: a.html as string | undefined,
 					text: a.text as string | undefined,
 					marketing: a.marketing as boolean | undefined,
 				});
+				out.content = findings;
+				out.content_ok = !findings.some((f) => f.level === "warning");
+			}
 			return out;
 		},
 	},
@@ -2202,7 +2421,11 @@ export const TOOLS: Tool[] = [
 			readOnly: t.readOnly,
 			destructive: t.destructive,
 			openWorld: t.openWorld,
-			run: async (a, ctx) => t.run(a, await personActor(orgFor(ctx, a.organization), ctx)),
+			run: async (a, ctx) => {
+				const actor = await personActor(orgFor(ctx, a.organization), ctx);
+				need(actor, t.needs);
+				return t.run(a, actor);
+			},
 		}),
 	),
 	// Everything else the dashboard does, by area (each tool checks its own permission).
@@ -2221,4 +2444,5 @@ export const TOOLS: Tool[] = [
 	...ANSWER_TOOLS,
 	...AI_TOOLS,
 	...PLATFORM_TOOLS,
+	...REPUTATION_TOOLS,
 ];

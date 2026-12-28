@@ -122,6 +122,17 @@ export async function saveMacro(
 	);
 	if (!hasAnyEffect) throw validation("Pick at least one action, reply text, or internal note");
 
+	if (v.inbox_id) {
+		const inbox = await db
+			.select({ id: schema.inboxes.id })
+			.from(schema.inboxes)
+			.where(
+				and(eq(schema.inboxes.id, v.inbox_id), eq(schema.inboxes.organization_id, brandId)),
+			)
+			.get();
+		if (!inbox) throw notFound("Inbox");
+	}
+
 	const row = {
 		id: existing?.id ?? `mac_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`,
 		organization_id: brandId,
@@ -170,12 +181,10 @@ export async function applyMacro(
 	macroId: string,
 	now = Date.now(),
 ) {
-	const conv = await db
-		.select()
-		.from(schema.conversations)
-		.where(eq(schema.conversations.id, conversationId))
-		.get();
-	if (!conv || !actor.brands.includes(conv.organization_id)) throw notFound("Conversation");
+	const { need } = await import("./inboxes");
+	const { conversationFor, updateConversation } = await import("./conversations");
+	need(actor, "read");
+	const { c: conv } = await conversationFor(actor, conversationId);
 	const macro = await db
 		.select()
 		.from(schema.inboxMacros)
@@ -186,7 +195,7 @@ export async function applyMacro(
 			),
 		)
 		.get();
-	if (!macro) throw notFound("Macro");
+	if (!macro || (macro.inbox_id && macro.inbox_id !== conv.inbox_id)) throw notFound("Macro");
 
 	const actions = (macro.actions ?? {}) as InboxMacroActions;
 	const applied: string[] = [];
@@ -201,6 +210,7 @@ export async function applyMacro(
 		applied.push(`priority:${actions.priority}`);
 	}
 	if (actions.assignee) {
+		need(actor, "triage");
 		const people = await assignees(actor.organizationId, null);
 		const target =
 			actions.assignee === "me" && actor.reader
@@ -219,7 +229,6 @@ export async function applyMacro(
 		await snooze(actor, conv, iso(now + actions.snooze_hours * 3_600_000), now);
 		applied.push(`snoozed:${actions.snooze_hours}h`);
 	} else if (actions.status) {
-		const { updateConversation } = await import("./conversations");
 		await updateConversation(actor, conv.id, { status: actions.status }, now);
 		applied.push(`status:${actions.status}`);
 	}
@@ -229,11 +238,12 @@ export async function applyMacro(
 		.set({ uses: sql`${schema.inboxMacros.uses} + 1` })
 		.where(eq(schema.inboxMacros.id, macro.id));
 
+	const { maskDigits } = await import("../lib/permissions");
 	const reply_text = macro.reply_text
 		? fillVariables(macro.reply_text, {
 				contact: conv.contact,
 				agent: actor.name,
-				subject: conv.subject,
+				subject: actor.masked ? maskDigits(conv.subject) : conv.subject,
 			})
 		: null;
 
@@ -302,9 +312,12 @@ export async function saveInboxView(
 	raw: unknown,
 	userId: string | null = null,
 	now = Date.now(),
+	permissions: { canManageAll?: boolean; canShare?: boolean } = {},
 ) {
 	const v = savedViewInput.parse(raw ?? {});
 	const org = await organizationOf(organizationId);
+	const canManageAll = permissions.canManageAll ?? true;
+	const canShare = permissions.canShare ?? true;
 	const existing = v.id
 		? await db
 				.select()
@@ -317,6 +330,15 @@ export async function saveInboxView(
 	if (v.id && !existing) throw notFound("Saved view");
 	if (existing && !existing.shared && existing.created_by && existing.created_by !== userId)
 		throw new ApiError(403, "forbidden", "You can only edit your own personal views");
+	if (existing?.shared && !canManageAll && existing.created_by && existing.created_by !== userId)
+		throw new ApiError(403, "forbidden", "Only the creator or an admin can edit this view");
+	const willShare = v.shared ?? existing?.shared ?? true;
+	if (willShare && !canShare)
+		throw new ApiError(
+			403,
+			"forbidden",
+			"You don't have permission to share views with the whole organization",
+		);
 
 	const row = {
 		id: existing?.id ?? `ivw_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`,
@@ -324,7 +346,7 @@ export async function saveInboxView(
 		name: v.name,
 		color: v.color ?? existing?.color ?? "blue",
 		filters: v.filters,
-		shared: v.shared ?? existing?.shared ?? true,
+		shared: willShare,
 		created_by: existing?.created_by ?? userId,
 		created_at: existing?.created_at ?? iso(now),
 		updated_at: iso(now),

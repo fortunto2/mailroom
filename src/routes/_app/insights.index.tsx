@@ -4,6 +4,7 @@ import type { ReactNode } from "react";
 import { z } from "zod";
 import { BrandFilter } from "@/components/brand-filter";
 import { CopyButton } from "@/components/copy";
+import { HumanNote } from "@/components/human-note";
 import { Page, PageHeader, Section, TableCard } from "@/components/page";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -60,6 +61,10 @@ const STATS = {
 	complaintRate: 0,
 	openRate: 0.42,
 	clickRate: 0.08,
+	human_opened: 400,
+	human_clicked: 80,
+	humanOpenRate: 0.34,
+	humanClickRate: 0.07,
 	bounce: "ok" as const,
 	complaint: "ok" as const,
 };
@@ -89,7 +94,7 @@ function InsightsSketch() {
 				})),
 				byTag: sample(rememberedRows("insights:tags", 3), (i) => ({
 					name: "category",
-					value: pick(i, ["receipt", "login", "reminder"]),
+					value: `${pick(i, ["receipt", "login", "reminder"])}${i > 2 ? i : ""}`,
 					...STATS,
 				})),
 				brands: sample(rememberedRows("insights:brands", 0), (i) => ({
@@ -98,11 +103,20 @@ function InsightsSketch() {
 				})),
 				brand: search.brand ?? null,
 				testAddress: "brand@in.example.com",
-				revenue: { currency: null, totals: [] },
+				revenue: {
+					currency: "USD",
+					totals: sample(rememberedRows("insights:revenue", 0, 1), () => ({
+						currency: "USD",
+						total: 4200,
+						purchases: 140,
+						credited: 1900,
+						credited_purchases: 60,
+					})),
+				},
 				gmail: rememberedRows("insights:gmail", 0)
 					? sample(rememberedRows("insights:gmail", 0), (i) => ({
 							id: `sketch-${i}`,
-							domain: pick(i, ["mail.example.com", "news.example.com"]),
+							domain: `${pick(i, ["mail", "news"])}${i > 1 ? i : ""}.example.com`,
 							needsWork: [],
 							status: "verified",
 							error: null,
@@ -129,6 +143,19 @@ function InsightsSketch() {
 	);
 }
 
+/** Everything sent: transactional and marketing together. */
+const bothStreams = (
+	streams: { opened: number; clicked: number; human_opened: number; human_clicked: number }[],
+) => {
+	const sum = (k: keyof (typeof streams)[number]) => streams.reduce((a, s) => a + s[k], 0);
+	return {
+		opened: sum("opened"),
+		clicked: sum("clicked"),
+		human_opened: sum("human_opened"),
+		human_clicked: sum("human_clicked"),
+	};
+};
+
 const tone = (level: "ok" | "warning" | "danger") =>
 	level === "danger"
 		? "text-destructive"
@@ -149,6 +176,7 @@ function Insights() {
 	useRememberRows("insights:providers", known ? data.latency.byProvider.length : undefined);
 	useRememberRows("insights:templates", known ? data.byTemplate.length : undefined);
 	useRememberRows("insights:tags", known ? data.byTag.length : undefined);
+	useRememberRows("insights:revenue", data.revenue.totals.length ? 1 : 0);
 	useRememberRows("insights:gmail", known ? (data.gmail?.length ?? 0) : undefined);
 	return (
 		<Page>
@@ -209,6 +237,11 @@ function Insights() {
 						/>
 					))}
 				</div>
+				<HumanNote
+					stats={bothStreams(data.byStream)}
+					from={days}
+					className="px-1"
+				/>
 				<TimeToInbox
 					latency={data.latency}
 					search={search}
@@ -479,7 +512,7 @@ function StreamCard({ s }: { s: Stats }) {
 			<dl className="grid grid-cols-3 gap-y-3 border-t border-border/70 px-5 py-4 text-sm sm:grid-cols-3">
 				<Figure label="Sent">{formatNumber(s.sent)}</Figure>
 				<Figure label="Delivered">{formatPercent(s.deliveryRate, 1)}</Figure>
-				<Figure label="Opened">{formatPercent(s.openRate, 1)}</Figure>
+				<Figure label="Opened">{formatPercent(s.humanOpenRate, 1)}</Figure>
 				<Figure
 					label="Bounced"
 					className={tone(s.bounce)}
@@ -492,7 +525,7 @@ function StreamCard({ s }: { s: Stats }) {
 				>
 					{formatPercent(s.complaintRate, 2)}
 				</Figure>
-				<Figure label="Clicked">{formatPercent(s.clickRate, 1)}</Figure>
+				<Figure label="Clicked">{formatPercent(s.humanClickRate, 1)}</Figure>
 			</dl>
 		</Card>
 	);
@@ -668,10 +701,10 @@ function StatsTable({
 									<Ph>{formatPercent(s.complaintRate, 2)}</Ph>
 								</TableCell>
 								<TableCell className="hidden text-right text-muted-foreground tabular-nums sm:table-cell">
-									<Ph>{formatPercent(s.openRate, 1)}</Ph>
+									<Ph>{formatPercent(s.humanOpenRate, 1)}</Ph>
 								</TableCell>
 								<TableCell className="hidden text-right text-muted-foreground tabular-nums lg:table-cell">
-									<Ph>{formatPercent(s.clickRate, 1)}</Ph>
+									<Ph>{formatPercent(s.humanClickRate, 1)}</Ph>
 								</TableCell>
 							</TableRow>
 						))}

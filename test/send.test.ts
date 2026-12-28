@@ -2,6 +2,7 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { eq, inArray, sql } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { defaultCredentialsError } from "@/server/aws-health";
+import { settleQuery } from "@/server/cron";
 import { db, schema } from "@/server/db";
 import { claimDue, type Dispatcher } from "@/server/dispatcher";
 import { applySesEvent } from "@/server/events";
@@ -480,8 +481,8 @@ describe("sending", () => {
 			expect((await storedContent(id))?.content.attachments).toBeUndefined();
 		});
 
-		it("fails it rather than send it twice when its message id can't be noted either", async () => {
-			const refuseIds = await runInDurableObject(dispatcher(), (_o: Dispatcher, state) => {
+		it("calls it sent rather than send it twice when its message id can't be noted either", async () => {
+			const refuse = await runInDurableObject(dispatcher(), (_o: Dispatcher, state) => {
 				const put = state.storage.put.bind(state.storage) as (
 					k: string,
 					v: unknown,
@@ -490,24 +491,22 @@ describe("sending", () => {
 					k: string,
 					v: unknown,
 				) => {
-					if (v) throw new Error("storage down");
+					if (k.startsWith("unrecorded:") && v) throw new Error("storage down");
 					await put(k, v);
 				}) as unknown as typeof state.storage.put);
 			});
-			const { aws, id } = await sentUnrecorded("twice@cliente.test").finally(() =>
-				refuseIds.mockRestore(),
-			);
-			// Its claim runs out, which used to be enough for the next run to send it.
-			await db
-				.update(schema.emails)
-				.set({ locked_until: new Date(Date.now() - 1000).toISOString() })
-				.where(eq(schema.emails.id, id));
+			const aws = fakeOutside();
+			const org = await seedOrg();
+			const to = "twice@cliente.test";
+			const input = parseSend({ from: `a@${org.domain}`, to, subject: "s", text: "t" });
+			const id = await unrecorded(async () => {
+				const [r] = await createEmails(org.id, [input], { queue: true });
+				await alarm();
+				return r?.id as string;
+			}).finally(() => refuse.mockRestore());
+			expect(await emailRow(id)).toMatchObject({ status: "sent", message_id: null });
 			await alarm();
-			expect(sentTo(aws, "twice@cliente.test")).toBe(1);
-			expect(await emailRow(id)).toMatchObject({
-				status: "failed",
-				error: expect.stringMatching(/didn't answer: it may have gone/),
-			});
+			expect(sentTo(aws, to)).toBe(1);
 		});
 
 		it("records an immediate send too, on a provider that sends no events", async () => {
@@ -553,6 +552,9 @@ describe("sending", () => {
 				})
 				.where(eq(schema.emails.id, id));
 
+		/** The cron, once SES's event has had its ten minutes. */
+		const cron = () => settleQuery(Date.now() + 11 * 60_000);
+
 		/** The next request to this host arrives, and its answer never does. */
 		async function losing(host: string) {
 			const outside = vi.mocked(fetch).getMockImplementation() as typeof fetch;
@@ -579,8 +581,8 @@ describe("sending", () => {
 			await alarm();
 			expect(aws.sends).toHaveLength(1);
 			expect((await emailRow(id))?.status).toBe("sending");
-			await due(id);
 			await alarm();
+			await cron();
 			expect(aws.sends).toHaveLength(1);
 			expect(await emailRow(id)).toMatchObject({
 				status: "failed",
@@ -599,6 +601,56 @@ describe("sending", () => {
 			expect((await emailRow(id))?.status).toBe("sent");
 		});
 
+		it("never asks SES again either when the lost answer can't be recorded, or the object died", async () => {
+			const aws = fakeOutside();
+			const org = await seedOrg();
+			const ids: string[] = [];
+			// What the last run left: SES was asked, and nobody knows more ("taken:" is the old name).
+			for (const note of ["unrecorded:", "taken:"]) {
+				const [r] = await createEmails(org.id, [input(org.domain, "lost@cliente.test")], {
+					queue: true,
+				});
+				const id = r?.id as string;
+				ids.push(id);
+				await db
+					.update(schema.emails)
+					.set({
+						status: "sending",
+						locked_until: new Date(Date.now() - 1000).toISOString(),
+					})
+					.where(eq(schema.emails.id, id));
+				await runInDurableObject(dispatcher(), (_o: Dispatcher, state) =>
+					state.storage.put(note + id, ""),
+				);
+			}
+			await alarm();
+			await cron();
+			for (const id of ids)
+				expect(await emailRow(id)).toMatchObject({
+					status: "failed",
+					error: expect.stringMatching(/check the events/),
+				});
+			expect(aws.sends).toHaveLength(0);
+		});
+
+		it("takes a cut-off answer for no answer", async () => {
+			const aws = fakeOutside();
+			const org = await seedOrg();
+			const outside = vi.mocked(fetch).getMockImplementation() as typeof fetch;
+			vi.mocked(fetch).mockImplementation(async (...a) => {
+				const before = aws.sends.length;
+				const res = await outside(...a);
+				return aws.sends.length > before ? new Response('{"MessageId":"01') : res;
+			});
+			const [r] = await createEmails(org.id, [input(org.domain, "cut@cliente.test")], {
+				queue: true,
+			});
+			await alarm();
+			await alarm();
+			expect(aws.sends).toHaveLength(1);
+			expect((await emailRow(r?.id as string))?.status).toBe("sending");
+		});
+
 		it("leaves an immediate send as sending, then failed, without a second letter", async () => {
 			const aws = fakeOutside();
 			await losing("email.us-east-1.amazonaws.com");
@@ -606,25 +658,24 @@ describe("sending", () => {
 			const [r] = await createEmails(org.id, [input(org.domain, "n@cliente.test")]);
 			expect(r).toMatchObject({ status: "sending" });
 			const id = r?.id as string;
-			// SES's event has its minute.
 			await alarm();
+			await settleQuery(Date.now());
 			expect((await emailRow(id))?.status).toBe("sending");
-			await db
-				.update(schema.emails)
-				.set({ created_at: new Date(Date.now() - 120_000).toISOString() })
-				.where(eq(schema.emails.id, id));
-			await alarm();
+			await cron();
 			expect((await emailRow(id))?.status).toBe("failed");
 			expect(aws.sends).toHaveLength(1);
 		});
 
-		it("asks Resend again under the same key, and Postmark never", async () => {
+		it("asks Resend again under the same key, and Postmark whether it has it", async () => {
 			const asked: { host: string; key: string | null }[] = [];
 			fakeOutside({
 				extra: (url, init) => {
 					if (!["api.resend.com", "api.postmarkapp.com"].includes(url.host)) return;
 					const key = new Headers(init?.headers).get("idempotency-key");
 					asked.push({ host: url.host, key });
+					// Postmark's search, by the email's id: it took the one whose answer was lost.
+					if (url.pathname === "/messages/outbound")
+						return Response.json({ Messages: [{ MessageID: "first" }] });
 					return Response.json({ id: `m-${uid()}`, MessageID: `m-${uid()}` });
 				},
 			});
@@ -648,13 +699,16 @@ describe("sending", () => {
 			const viaResend = await lose("resend", "api.resend.com");
 			expect((await emailRow(viaResend))?.status).toBe("sent");
 			expect(asked).toEqual([
-				{ host: "api.resend.com", key: viaResend },
-				{ host: "api.resend.com", key: viaResend },
+				{ host: "api.resend.com", key: `mailroom/${viaResend}` },
+				{ host: "api.resend.com", key: `mailroom/${viaResend}` },
 			]);
 			asked.length = 0;
 			const viaPostmark = await lose("postmark", "api.postmarkapp.com");
-			expect((await emailRow(viaPostmark))?.status).toBe("failed");
-			expect(asked).toHaveLength(1);
+			expect(await emailRow(viaPostmark)).toMatchObject({
+				status: "sent",
+				message_id: "postmark:first",
+			});
+			expect(asked).toHaveLength(2);
 		});
 
 		/** An email queued for a brand on Resend, which answers as `answer` says. */
@@ -680,9 +734,11 @@ describe("sending", () => {
 			});
 			const id = r?.id as string;
 			await alarm();
+			/** Its next try, and the cron after it. */
 			const again = async () => {
 				await due(id);
 				await alarm();
+				await cron();
 				return emailRow(id);
 			};
 			return { aws, asked, via, id, again };
@@ -699,8 +755,6 @@ describe("sending", () => {
 			const { aws, asked, via, id, again } = await viaResend(answer);
 			expect((await emailRow(id))?.status).toBe("queued");
 			await via("postmark");
-			await again();
-			await via("ses");
 			expect(await again()).toMatchObject(mayHaveGone);
 			expect(asked).toEqual(["api.resend.com"]);
 			expect(aws.sends).toHaveLength(0);
@@ -717,7 +771,6 @@ describe("sending", () => {
 				"retry",
 			);
 			await via("ses");
-			await again();
 			expect(await again()).toMatchObject(mayHaveGone);
 			expect(asked).toHaveLength(1);
 			expect(aws.sends).toHaveLength(0);
@@ -738,37 +791,11 @@ describe("sending", () => {
 			const yesterday = new Date(Date.now() - 86_400_000).toISOString();
 			await db
 				.update(schema.emails)
-				.set({ error: error.replace(/\S+Z(?=: )/, yesterday) })
+				.set({ error: error.replace(/asked \S+Z/, `asked ${yesterday}`) })
 				.where(eq(schema.emails.id, long.id));
 			up = true;
-			await long.again();
 			expect(await long.again()).toMatchObject(mayHaveGone);
 			expect(long.asked).toHaveLength(1);
-		});
-
-		it("sends one whose run died before the provider was asked", async () => {
-			const aws = fakeOutside();
-			const org = await seedOrg();
-			const [r] = await createEmails(org.id, [input(org.domain, "early@cliente.test")], {
-				queue: true,
-			});
-			const id = r?.id as string;
-			// What a run leaves if it dies as it looks the account up: nothing noted yet.
-			const noted = await runInDurableObject(dispatcher(), async (o: Dispatcher, state) => {
-				let seen: number | undefined;
-				const spy = vi
-					.spyOn(transports, "sendViaExternalTransport")
-					.mockImplementationOnce(async () => {
-						seen = (await state.storage.list({ prefix: "taken:" })).size;
-						return null;
-					});
-				await o.alarm();
-				spy.mockRestore();
-				return seen;
-			});
-			expect(noted).toBe(0);
-			expect((await emailRow(id))?.status).toBe("sent");
-			expect(aws.sends).toHaveLength(1);
 		});
 	});
 
@@ -796,9 +823,12 @@ describe("sending", () => {
 			.set({ status: "sending", locked_until: new Date(Date.now() - 1000).toISOString() })
 			.where(eq(schema.emails.id, good));
 		const left = await runInDurableObject(dispatcher(), async (o: Dispatcher, state) => {
-			await state.storage.put({ [`taken:${bad}`]: "", [`taken:${good}`]: `0100-${uid()}` });
+			await state.storage.put({
+				[`unrecorded:${bad}`]: `0100-${uid()}`,
+				[`unrecorded:${good}`]: `0100-${uid()}`,
+			});
 			await o.alarm();
-			return (await state.storage.list({ prefix: "taken:" })).size;
+			return (await state.storage.list({ prefix: "unrecorded:" })).size;
 		});
 		expect(left).toBe(0);
 		expect((await emailRow(good))?.status).toBe("sent");

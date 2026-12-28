@@ -1,8 +1,9 @@
 import { and, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { refuseContent } from "../lib/file-safety";
 import { toBase64, unsafeSvg } from "../lib/svg-safety";
-import { db, schema } from "./db";
+import { chunk, db, schema } from "./db";
 import { validation } from "./errors";
+import { logoShownHere } from "./public-host";
 import { iso } from "./time";
 
 export { unsafeSvg };
@@ -105,10 +106,11 @@ export async function setOrgLogo(organizationId: string, dataUrl: string | null)
 const logoUrl = (id: string, at: string) =>
 	`/logos/${encodeURIComponent(id)}?v=${encodeURIComponent(at)}`;
 
-/** An organization's uploaded logo, for /logos/<id>. */
+/** An organization's uploaded logo, for /logos/<id> (scoped on a custom host). */
 export async function orgLogoImage(
 	organizationId: string,
 ): Promise<{ bytes: Uint8Array<ArrayBuffer>; type: string } | null> {
+	if (!(await logoShownHere(organizationId))) return null;
 	const row = await db
 		.select({ type: schema.orgLogos.content_type, data: schema.orgLogos.data })
 		.from(schema.orgLogos)
@@ -128,38 +130,47 @@ export async function orgLogos(organizationIds: string[]): Promise<Map<string, O
 	if (!ids.length) return out;
 	const d = schema.domains;
 	const b = schema.brands;
-	const [own, links, domains] = await Promise.all([
-		db
-			.select({
-				id: schema.orgLogos.organization_id,
-				at: schema.orgLogos.updated_at,
-				data: sql<number>`${schema.orgLogos.data} is not null`,
-				background: schema.orgLogos.background,
-			})
-			.from(schema.orgLogos)
-			.where(inArray(schema.orgLogos.organization_id, ids)),
-		db.select({ id: b.id, parent: b.parent_id }).from(b).where(inArray(b.parent_id, ids)),
-		db
-			.select({
-				name: d.name,
-				owner: d.organization_id,
-				status: d.status,
-				at: d.bimi_updated_at,
-			})
-			.from(d)
-			.where(
-				and(
-					isNotNull(d.bimi_logo),
-					or(
-						inArray(d.organization_id, ids),
-						inArray(
-							d.organization_id,
-							db.select({ id: b.id }).from(b).where(inArray(b.parent_id, ids)),
+	const own: { id: string; at: string; data: number; background: string | null }[] = [];
+	const links: { id: string; parent: string }[] = [];
+	const domains: { name: string; owner: string; status: string; at: string | null }[] = [];
+	// The domains query binds `ids` twice (in the outer OR and the subquery), so 45 per slice stays <= 90 params.
+	for (const part of chunk(ids, 45)) {
+		const [ownPart, linksPart, domainsPart] = await Promise.all([
+			db
+				.select({
+					id: schema.orgLogos.organization_id,
+					at: schema.orgLogos.updated_at,
+					data: sql<number>`${schema.orgLogos.data} is not null`,
+					background: schema.orgLogos.background,
+				})
+				.from(schema.orgLogos)
+				.where(inArray(schema.orgLogos.organization_id, part)),
+			db.select({ id: b.id, parent: b.parent_id }).from(b).where(inArray(b.parent_id, part)),
+			db
+				.select({
+					name: d.name,
+					owner: d.organization_id,
+					status: d.status,
+					at: d.bimi_updated_at,
+				})
+				.from(d)
+				.where(
+					and(
+						isNotNull(d.bimi_logo),
+						or(
+							inArray(d.organization_id, part),
+							inArray(
+								d.organization_id,
+								db.select({ id: b.id }).from(b).where(inArray(b.parent_id, part)),
+							),
 						),
 					),
 				),
-			),
-	]);
+		]);
+		own.push(...ownPart);
+		links.push(...linksPart);
+		domains.push(...domainsPart);
+	}
 	const backgrounds = new Map(own.map((r) => [r.id, r.background]));
 	for (const r of own)
 		if (r.data)

@@ -18,6 +18,7 @@ import { orgContext } from "./org";
 import { publicUrl, shownHere } from "./public-host";
 import { iso } from "./time";
 import { brandWidget, verifyTurnstile } from "./turnstile";
+import { once } from "./webhook-receipts";
 
 /**
  * Public sign-up forms: a newsletter box on any website. The site's form posts to
@@ -47,7 +48,12 @@ export const formInput = z.object({
 	title: z.string().trim().min(1).max(200).optional(),
 	segment_id: z.string().max(100).nullish(),
 	topic_id: z.string().max(100).nullish(),
-	from: z.string().trim().min(3).max(320),
+	from: z
+		.string()
+		.trim()
+		.min(3)
+		.max(320)
+		.refine((s) => !/[\r\n\0]/.test(s), "from: line breaks aren't allowed"),
 	ask_name: z.boolean().optional(),
 	website: url.nullish().or(z.literal("")),
 	redirect_url: url.nullish().or(z.literal("")),
@@ -118,11 +124,13 @@ async function checkRefs(
 const newId = () => `frm_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
 
 export async function listForms(brands: string[]) {
+	if (!brands.length) return [];
 	return db.select().from(t).where(inArray(t.organization_id, brands)).orderBy(asc(t.created_at));
 }
 
 export async function getForm(brands: string | string[], id: string) {
 	const list = Array.isArray(brands) ? brands : [brands];
+	if (!list.length) throw notFound("Sign-up form");
 	const row = await db
 		.select()
 		.from(t)
@@ -183,7 +191,7 @@ export async function updateForm(brand: string, id: string, raw: unknown, now = 
 			design: v.design ? parseDesign({ ...parseDesign(x.design), ...v.design }) : x.design,
 			updated_at: iso(now),
 		})
-		.where(eq(t.id, id))
+		.where(and(eq(t.id, id), eq(t.organization_id, brand)))
 		.returning();
 	if (v.website !== undefined && (v.website || null) !== x.website) await turnstileFor(brand);
 	return row as SignupForm;
@@ -191,7 +199,7 @@ export async function updateForm(brand: string, id: string, raw: unknown, now = 
 
 export async function deleteForm(brand: string, id: string) {
 	const x = await getForm(brand, id);
-	await db.delete(t).where(eq(t.id, id));
+	await db.delete(t).where(and(eq(t.id, id), eq(t.organization_id, brand)));
 	if (x.website) await turnstileFor(brand);
 	return x;
 }
@@ -358,6 +366,8 @@ const CORS = {
 export async function handleSubscribe(request: Request, now = Date.now()): Promise<Response> {
 	const u = new URL(request.url);
 	if (u.pathname === "/subscribe/confirm") {
+		if (request.method !== "GET" && request.method !== "HEAD" && request.method !== "POST")
+			return new Response("Method not allowed", { status: 405 });
 		// Opening the link only asks: mail scanners open every link, and a sign-up is the person's.
 		if (request.method !== "POST") return confirmPage(u.searchParams.get("t") ?? "", now);
 		const form = await request.formData().catch(() => null);
@@ -557,16 +567,19 @@ async function signUp(request: Request, f: SignupForm, now: number, trusted = fa
 		: "If it wasn't you, ignore this email: you won't be subscribed.";
 	const html = `<!doctype html><html lang="${language}"><body style="margin:0;padding:32px 16px;background:#f6f6f4;font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;color:#1c1c1a"><table role="presentation" width="100%" style="max-width:480px;margin:0 auto;background:#fff;border:1px solid #e7e6e1;border-radius:12px"><tr><td style="padding:32px"><p style="margin:0 0 20px;font-size:15px;font-weight:600">${esc(brand)}</p><h1 style="margin:0 0 12px;font-size:20px;font-weight:600">${heading}</h1><p style="margin:0 0 12px;font-size:14px;line-height:1.55;color:#4a4a46">${esc(requestText)}</p><p style="margin:24px 0"><a href="${esc(link)}" style="display:inline-block;background:#1c1c1a;color:#fff;text-decoration:none;font-size:14px;font-weight:500;padding:10px 18px;border-radius:8px">${button}</a></p><p style="margin:0;font-size:13px;color:#77776f">${ignore}</p></td></tr></table></body></html>`;
 	const text = `${heading}\n\n${requestText}\n\n${button}: ${link}\n\n${ignore}`;
+	const oneLine = (s: string) => s.replace(/[\r\n\0]+/g, " ").trim();
+	const safeBrand = oneLine(brand);
+	const safeTitle = oneLine(f.title);
 	try {
 		const [r] = await createEmails(
 			f.organization_id,
 			[
 				parseSend({
-					from: brand
-						? `"${brand.replace(/["\\]/g, "")}" <${bareAddress(f.from)}>`
+					from: safeBrand
+						? `"${safeBrand.replace(/["\\]/g, "")}" <${bareAddress(f.from)}>`
 						: f.from,
 					to: email,
-					subject: `${heading} ${russian ? "на" : "to"} ${f.title}`,
+					subject: `${heading} ${russian ? "на" : "to"} ${safeTitle}`,
 					html,
 					text,
 					tags: [
@@ -663,14 +676,46 @@ async function alreadySubscribed(f: SignupForm, email: string) {
 			.get();
 		if (!inIt) return false;
 	}
-	return !f.topic_id;
+	if (f.topic_id) {
+		const [sub, topic] = await Promise.all([
+			db
+				.select({ subscription: schema.contactTopics.subscription })
+				.from(schema.contactTopics)
+				.where(
+					and(
+						eq(schema.contactTopics.contact_id, c.id),
+						eq(schema.contactTopics.topic_id, f.topic_id),
+					),
+				)
+				.get(),
+			db
+				.select({ default_subscription: schema.topics.default_subscription })
+				.from(schema.topics)
+				.where(
+					and(
+						eq(schema.topics.id, f.topic_id),
+						eq(schema.topics.organization_id, f.organization_id),
+					),
+				)
+				.get(),
+		]);
+		const effective = sub?.subscription ?? topic?.default_subscription ?? "opt_out";
+		if (effective !== "opt_in") return false;
+	}
+	return true;
+}
+
+async function tokenKey(formId: string, token: string) {
+	const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
+	const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+	return `signup-confirm:${formId}:${hex}`;
 }
 
 /** GET /subscribe/confirm: a button that confirms (POST), so only the person subscribes. */
 async function confirmPage(token: string, now: number) {
 	const p = await readToken(token, now);
 	const f = p ? await liveForm(p.f) : null;
-	if (!p || !f)
+	if (!p || !f || !shownHere(f.organization_id))
 		return page(
 			"Link expired",
 			"<h1>This link has expired</h1><p>Sign up again and use the link in the new email.</p>",
@@ -691,38 +736,51 @@ async function confirm(token: string, now: number) {
 	);
 	if (!p) return bad;
 	const f = await liveForm(p.f);
-	if (!f) return bad;
-	const { getContact, upsertContact } = await import("./contacts");
-	// The names typed on the form are for a new contact; a known one keeps theirs.
-	const known = await getContact(f.organization_id, p.e).catch(() => null);
-	const { created, contact } = await upsertContact(
-		f.organization_id,
-		{
-			email: p.e,
-			...(p.n && !known ? { first_name: p.n } : {}),
-			...(p.l && !known ? { last_name: p.l } : {}),
-			unsubscribed: false,
-			...(f.segment_id ? { segments: [f.segment_id] } : {}),
-			...(f.topic_id ? { topics: [{ id: f.topic_id, subscription: "opt_in" }] } : {}),
-			source: p.r ? "referral" : `form:${f.id}`,
-			...(p.s ? { source_detail: p.s } : {}),
+	if (!f || !shownHere(f.organization_id)) return bad;
+	const out = await once(
+		await tokenKey(f.id, token),
+		async () => {
+			const { getContact, upsertContact } = await import("./contacts");
+			// The names typed on the form are for a new contact; a known one keeps theirs.
+			const known = await getContact(f.organization_id, p.e).catch(() => null);
+			const { created, contact } = await upsertContact(
+				f.organization_id,
+				{
+					email: p.e,
+					...(p.n && !known ? { first_name: p.n } : {}),
+					...(p.l && !known ? { last_name: p.l } : {}),
+					unsubscribed: false,
+					...(f.segment_id ? { segments: [f.segment_id] } : {}),
+					...(f.topic_id ? { topics: [{ id: f.topic_id, subscription: "opt_in" }] } : {}),
+					source: p.r ? "referral" : `form:${f.id}`,
+					...(p.s ? { source_detail: p.s } : {}),
+				},
+				now,
+			);
+			const { onFormSubmitted } = await import("./automations");
+			await onFormSubmitted(f.organization_id, contact.id, f.id, now);
+			if (created) {
+				await db
+					.update(t)
+					.set({ confirmed: sql`${t.confirmed} + 1` })
+					.where(eq(t.id, f.id));
+				if (p.r) {
+					const { creditReferral } = await import("./referrals");
+					await creditReferral(f.organization_id, p.r, contact, now).catch((e) =>
+						console.error("signup: referral not credited", e),
+					);
+				}
+			}
 		},
 		now,
 	);
-	const { onFormSubmitted } = await import("./automations");
-	await onFormSubmitted(f.organization_id, contact.id, f.id, now);
-	if (created) {
-		await db
-			.update(t)
-			.set({ confirmed: sql`${t.confirmed} + 1` })
-			.where(eq(t.id, f.id));
-		if (p.r) {
-			const { creditReferral } = await import("./referrals");
-			await creditReferral(f.organization_id, p.r, contact, now).catch((e) =>
-				console.error("signup: referral not credited", e),
-			);
-		}
-	}
+	if (out.state === "busy")
+		return new Response("Still confirming; try again in a moment", {
+			status: 503,
+			headers: { "retry-after": "5" },
+		});
+	// Pressed again after unsubscribing: the link is spent, and they aren't subscribed.
+	if (out.state === "done" && !(await alreadySubscribed(f, p.e))) return bad;
 	if (f.redirect_url) return Response.redirect(f.redirect_url, 303);
 	return page(
 		"You're subscribed",

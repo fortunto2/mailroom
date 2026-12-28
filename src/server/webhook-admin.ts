@@ -1,24 +1,59 @@
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
+import { isPrivateWebhookHost } from "../lib/safe-url";
 import { orgOf } from "./brands";
 import { db, schema } from "./db";
 import { notFound, validation } from "./errors";
 import { iso } from "./time";
 import { forgetHooks, INBOX_EVENTS, newSecret, WEBHOOK_EVENTS } from "./webhooks";
 
-const input = z.object({
-	url: z
-		.string()
-		.url()
-		.refine(
-			(u) => u.startsWith("https://") || /^http:\/\/(localhost|127\.0\.0\.1)/.test(u),
-			"the URL must use https",
-		),
+const url = z
+	.string()
+	.url()
+	.refine((u) => {
+		try {
+			return new URL(u).protocol === "https:";
+		} catch {
+			return false;
+		}
+	}, "the URL must use https")
+	.refine((u) => !isPrivateWebhookHost(u), "private or local webhook hosts are not allowed");
+
+/** Resend's names work too: `endpoint` for the url, `status` for enabled. */
+export const webhookInput = z.object({
+	url: url.optional().describe("Where the events are posted (https). `endpoint` works too."),
+	endpoint: url.optional().describe("Resend's name for `url`."),
 	events: z.array(z.enum(WEBHOOK_EVENTS)).min(1),
 	enabled: z.boolean().optional(),
-	/** Only this agent inbox's conversation events (inbox.*). */
-	inbox_id: z.string().nullish(),
+	status: z.enum(["enabled", "disabled"]).optional().describe("Resend's name for `enabled`."),
+	inbox_id: z
+		.string()
+		.nullish()
+		.describe("Only this agent inbox's conversation events (`inbox.*`)."),
+	skip_stale_retries: z
+		.boolean()
+		.optional()
+		.describe(
+			"Don't retry an `inbox.message.received` once the team has replied after it, the conversation is resolved, or a newer message of the conversation was delivered here or is about to be. The first try is always made. Off by default.",
+		),
 });
+export const webhookUpdateInput = webhookInput.omit({ inbox_id: true }).partial();
+
+/** The fields under Mailroom's names; the same thing said twice must agree. */
+function named<T extends z.output<typeof webhookUpdateInput>>({ endpoint, status, ...v }: T) {
+	if (endpoint !== undefined && v.url !== undefined && endpoint !== v.url)
+		throw validation("`url` and `endpoint` are the same thing: give one");
+	const on = status === undefined ? undefined : status === "enabled";
+	if (on !== undefined && v.enabled !== undefined && on !== v.enabled)
+		throw validation("`enabled` and `status` are the same thing: give one");
+	const to = v.url ?? endpoint;
+	const enabled = v.enabled ?? on;
+	return {
+		...v,
+		...(to !== undefined ? { url: to } : {}),
+		...(enabled !== undefined ? { enabled } : {}),
+	};
+}
 
 /** An inbox's own webhook takes only conversation events, and only of an inbox of the
  * organization's. */
@@ -37,7 +72,8 @@ async function checkInbox(organizationId: string, inboxId: string, events: strin
 }
 
 export async function createWebhook(organizationId: string, raw: unknown) {
-	const v = input.parse(raw);
+	const v = named(webhookInput.parse(raw));
+	if (!v.url) throw validation("endpoint: give the URL the events go to");
 	if (v.inbox_id) await checkInbox(organizationId, v.inbox_id, v.events);
 	const row = {
 		id: crypto.randomUUID(),
@@ -47,6 +83,7 @@ export async function createWebhook(organizationId: string, raw: unknown) {
 		secret: newSecret(),
 		enabled: v.enabled ?? true,
 		inbox_id: v.inbox_id ?? null,
+		skip_stale_retries: v.skip_stale_retries ?? false,
 		created_at: iso(),
 	};
 	await db.insert(schema.webhooks).values(row);
@@ -55,7 +92,7 @@ export async function createWebhook(organizationId: string, raw: unknown) {
 }
 
 export async function updateWebhook(organizationId: string, id: string, raw: unknown) {
-	const { inbox_id: _ignored, ...v } = input.partial().parse(raw);
+	const v = named(webhookUpdateInput.parse(raw));
 	const where = and(
 		eq(schema.webhooks.id, id),
 		eq(schema.webhooks.organization_id, organizationId),

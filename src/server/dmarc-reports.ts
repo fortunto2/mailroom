@@ -1,8 +1,8 @@
 import { and, desc, eq, gte, inArray, sql } from "drizzle-orm";
 import { XMLParser } from "fast-xml-parser";
-import { Gunzip, strFromU8, unzipSync } from "fflate";
+import { Gunzip, strFromU8, Unzip, UnzipInflate, UnzipPassThrough } from "fflate";
 import PostalMime from "postal-mime";
-import { db, schema } from "./db";
+import { chunk, db, schema } from "./db";
 import { retrying } from "./db/retry";
 import { dmarcReportsAddress } from "./dmarc-address";
 
@@ -40,6 +40,10 @@ export interface AggregateReport {
 
 const list = <T>(v: T | T[] | undefined): T[] => (v == null ? [] : Array.isArray(v) ? v : [v]);
 const str = (v: unknown) => (v == null || v === "" ? null : String(v).trim().toLowerCase());
+const ENTITIES: Record<string, string> = { lt: "<", gt: ">", quot: '"', apos: "'", amp: "&" };
+/** XML's own five entities (the parser leaves every entity as it is). */
+const plain = (s: string) =>
+	s.replace(/&(lt|gt|quot|apos|amp);/g, (_, e: string) => ENTITIES[e] ?? "");
 const time = (v: unknown) => {
 	const n = Number(v);
 	return new Date(Number.isFinite(n) ? n * 1000 : 0).toISOString();
@@ -65,7 +69,12 @@ type XmlRecord = {
 
 /** A report's XML, read. Null when it isn't a DMARC aggregate report. */
 export function parseAggregateReport(xml: string): AggregateReport | null {
-	const doc = new XMLParser({ ignoreAttributes: true, parseTagValue: false }).parse(xml);
+	const doc = new XMLParser({
+		ignoreAttributes: true,
+		parseTagValue: false,
+		// Disable DTD/entity expansion (Billion Laughs DoS) on untrusted email attachments.
+		processEntities: false,
+	}).parse(xml);
 	const f = doc?.feedback;
 	const meta = f?.report_metadata;
 	const domain = str(f?.policy_published?.domain);
@@ -88,7 +97,7 @@ export function parseAggregateReport(xml: string): AggregateReport | null {
 		];
 	});
 	return {
-		reporter: String(meta.org_name).trim(),
+		reporter: plain(String(meta.org_name)).trim(),
 		report_id: String(meta.report_id).trim(),
 		domain,
 		policy: str(f.policy_published.p),
@@ -100,6 +109,8 @@ export function parseAggregateReport(xml: string): AggregateReport | null {
 
 /** A report unpacked is at most this big: a few KB compressed can't grow into gigabytes. */
 const MAX_XML = 20 * 1024 * 1024;
+/** Cap inbound DMARC email body reads to protect Worker memory. */
+const MAX_DMARC_EMAIL = 25 * 1024 * 1024;
 
 function gunzipCapped(bytes: Uint8Array): Uint8Array {
 	const parts: Uint8Array[] = [];
@@ -119,16 +130,51 @@ function gunzipCapped(bytes: Uint8Array): Uint8Array {
 	return out;
 }
 
+/** Streams only the first .xml entry out of a ZIP, capping real decompressed bytes (not spoofable headers). */
+function unzipFirstXmlCapped(bytes: Uint8Array): Uint8Array | null {
+	let matched = false;
+	const parts: Uint8Array[] = [];
+	let total = 0;
+	let failure: unknown = null;
+	const u = new Unzip((file) => {
+		if (matched || !/\.xml$/i.test(file.name)) return;
+		matched = true;
+		file.ondata = (err, data) => {
+			if (err) {
+				failure = err;
+				return;
+			}
+			total += data.byteLength;
+			if (total > MAX_XML) {
+				failure = new Error("DMARC report too big unpacked");
+				throw failure;
+			}
+			parts.push(data);
+		};
+		file.start();
+	});
+	u.register(UnzipPassThrough);
+	u.register(UnzipInflate);
+	u.push(bytes, true);
+	if (failure) throw failure;
+	if (!matched) return null;
+	const out = new Uint8Array(total);
+	let at = 0;
+	for (const p of parts) {
+		out.set(p, at);
+		at += p.byteLength;
+	}
+	return out;
+}
+
 /** The XML in a report file: .xml, .xml.gz or .zip (what providers attach). */
 export function reportXml(name: string, bytes: Uint8Array): string | null {
 	if (bytes[0] === 0x1f && bytes[1] === 0x8b) return strFromU8(gunzipCapped(bytes));
 	if (bytes[0] === 0x50 && bytes[1] === 0x4b) {
-		const files = unzipSync(bytes, {
-			filter: (f) => /\.xml$/i.test(f.name) && f.originalSize <= MAX_XML,
-		});
-		const first = Object.values(files)[0];
+		const first = unzipFirstXmlCapped(bytes);
 		return first ? strFromU8(first) : null;
 	}
+	if (bytes.byteLength > MAX_XML) throw new Error("DMARC report too big");
 	return /\.xml$/i.test(name) || strFromU8(bytes.slice(0, 200)).includes("<feedback")
 		? strFromU8(bytes)
 		: null;
@@ -181,11 +227,14 @@ function isDuplicateReport(error: unknown): boolean {
  */
 export async function storeReport(r: AggregateReport, now = Date.now()): Promise<boolean> {
 	const names = [...new Set([r.domain, ...r.rows.map((x) => x.header_from)])];
-	const known = await db
-		.select({ name: schema.domains.name })
-		.from(schema.domains)
-		.where(inArray(schema.domains.name, names.slice(0, 90)));
-	const ours = new Set(known.map((k) => k.name));
+	const ours = new Set<string>();
+	for (const part of chunk(names)) {
+		const known = await db
+			.select({ name: schema.domains.name })
+			.from(schema.domains)
+			.where(inArray(schema.domains.name, part));
+		for (const k of known) ours.add(k.name);
+	}
 	// A report for the parent domain (acme.com) still covers a sending subdomain's rows.
 	const rows = r.rows.filter((x) => ours.has(x.header_from) || ours.has(r.domain));
 	if (!rows.length) return false;
@@ -273,7 +322,25 @@ export async function receiveDmarcEmail(message: {
 	from: string;
 	to: string;
 }) {
-	const raw = await new Response(message.raw).arrayBuffer();
+	const reader = message.raw.getReader();
+	const parts: Uint8Array[] = [];
+	let total = 0;
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		total += value.byteLength;
+		if (total > MAX_DMARC_EMAIL) {
+			await reader.cancel().catch(() => {});
+			throw new Error("DMARC email exceeds size limit");
+		}
+		parts.push(value);
+	}
+	const raw = new Uint8Array(total);
+	let at = 0;
+	for (const p of parts) {
+		raw.set(p, at);
+		at += p.byteLength;
+	}
 	const reports = await reportsInEmail(raw);
 	let kept = 0;
 	for (const r of reports) if (await storeReport(r)) kept++;

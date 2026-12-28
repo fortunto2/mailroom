@@ -138,6 +138,26 @@ export async function inboxReport(actor: InboxActor, o: ReportInput = {}) {
 		)
 		.limit(CAP);
 
+	// Conversations the agent passed to a person after telling the customer so: its message there
+	// isn't an answer.
+	const run = schema.aiRuns;
+	const passedOn = new Set(
+		(
+			await db
+				.selectDistinct({ id: run.conversation_id })
+				.from(run)
+				.where(
+					and(
+						inArray(run.organization_id, actor.brands.length ? actor.brands : [""]),
+						// Written out: a bound value wouldn't use the partial index.
+						sql`${run.told_customer} = 1`,
+						gte(run.created_at, prevStart),
+					),
+				)
+				.limit(CAP)
+		).map((x) => x.id),
+	);
+
 	// Agents' drafts: discarded ones are only in the activity.
 	const discarded = await db
 		.select({ at: a.created_at, detail: a.detail })
@@ -145,7 +165,11 @@ export async function inboxReport(actor: InboxActor, o: ReportInput = {}) {
 		.where(
 			and(
 				inArray(a.organization_id, actor.brands.length ? actor.brands : [""]),
-				one ? eq(a.inbox_id, one.id) : undefined,
+				one
+					? eq(a.inbox_id, one.id)
+					: actor.inboxIds
+						? inArray(a.inbox_id, actor.inboxIds)
+						: undefined,
 				eq(a.action, "draft.discarded"),
 				gte(a.created_at, prevStart),
 				lt(a.created_at, end),
@@ -236,7 +260,7 @@ export async function inboxReport(actor: InboxActor, o: ReportInput = {}) {
 		}
 		let deflected = 0;
 		for (const id of agentOnlyConvIds) {
-			if (!humanConvIds.has(id)) deflected++;
+			if (!humanConvIds.has(id) && !passedOn.has(id)) deflected++;
 		}
 		return {
 			conversations: rows.length,
@@ -468,9 +492,12 @@ export async function inboxReport(actor: InboxActor, o: ReportInput = {}) {
 		by_channel: byChannel,
 		by_priority: byPriority,
 		/** What people asked the chat or the help center's search that no article answered. */
-		no_article: await import("./help-center").then((m) =>
-			m.helpGaps(actor.brands, Math.max(span, 1), now, 10),
-		),
+		no_article: await import("./help-center").then(async (m) => {
+			const gaps = await m.helpGaps(actor.brands, Math.max(span, 1), now, 10);
+			if (!actor.masked) return gaps;
+			const { maskDigits } = await import("../lib/permissions");
+			return gaps.map((g) => ({ ...g, question: maskDigits(g.question) }));
+		}),
 		/** It read CAP rows of something: older or busier data may be left out. */
 		capped: [started, resolvedRows, replies, inbound].some((r) => r.length >= CAP),
 	};

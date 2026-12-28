@@ -7,7 +7,9 @@ import { retrying } from "./db/retry";
 import { baseUrl, cfg } from "./env";
 import { ApiError, validation } from "./errors";
 import { applySesEvent } from "./events";
+import { classify } from "./human";
 import { forgetOrg } from "./org";
+import { forgetHosts } from "./public-host";
 import { getSetting } from "./settings";
 import { iso } from "./time";
 
@@ -20,7 +22,8 @@ import { iso } from "./time";
  * - a 1×1 image https://<tracking host>/o/<email id>/<signature> records the open.
  * The tracking host is the domain's own links.<domain> once its CNAME and certificate are in
  * place (a Cloudflare for SaaS custom hostname on TRACKING_ZONE_ID), else Mailroom's address.
- * Clicks and opens go through applySesEvent as SES's did: counters, webhooks, timelines.
+ * Clicks and opens go through applySesEvent as SES's did: counters, webhooks, timelines. Whether a
+ * person or a machine made each one is decided there (src/server/human.ts).
  *
  * It starts once the configuration sets no longer ask SES for opens and clicks (the setting
  * own_tracking_at, set by syncEventDestinations); until then SES tracks as before.
@@ -119,6 +122,7 @@ export async function trackHtml(html: string, emailId: string, t: Tracking): Pro
 			if (
 				!href ||
 				!url ||
+				/[\r\n\0]/.test(url) ||
 				UNTRACKED.test(url) ||
 				!/^https?:\/\//i.test(url) ||
 				owns.some((own) => url.startsWith(own)) ||
@@ -158,10 +162,14 @@ export async function handleTracking(request: Request, ctx?: ExecutionContext) {
 		if (ctx) ctx.waitUntil(work);
 		else return work;
 	};
-	const who = {
+	const who: Who = {
 		timestamp: iso(),
 		ipAddress: request.headers.get("cf-connecting-ip") ?? undefined,
 		userAgent: request.headers.get("user-agent") ?? undefined,
+		// A browser loading ahead of time says so, in the header each one uses.
+		prefetch: ["sec-purpose", "purpose", "x-moz"].some((h) =>
+			/prefetch|preview/i.test(request.headers.get(h) ?? ""),
+		),
 	};
 	if (parts[0] === "c" && parts.length === 4) {
 		const [, emailId, encoded, sig] = parts as [string, string, string, string];
@@ -170,13 +178,14 @@ export async function handleTracking(request: Request, ctx?: ExecutionContext) {
 		if (
 			!UUID.test(emailId) ||
 			!/^https?:\/\//i.test(target) ||
+			/[\r\n\0]/.test(target) ||
 			!same(sig, await sign(`c:${emailId}:${target}`))
 		)
 			return new Response("This link isn't valid.", { status: 404 });
 		// Link checkers ask with HEAD: no click.
 		if (request.method === "GET") {
 			await record(click(emailId, target, who));
-			await learn(emailId, request, ctx);
+			await learn(emailId, "click", who, request, ctx);
 		}
 		return new Response(null, {
 			status: 302,
@@ -197,7 +206,7 @@ export async function handleTracking(request: Request, ctx?: ExecutionContext) {
 			await record(open(emailId, who));
 			// Gmail's and Yahoo's image proxies open from their own data centers, not the reader's.
 			if (!/GoogleImageProxy|YahooMailProxy/i.test(who.userAgent ?? ""))
-				await learn(emailId, request, ctx);
+				await learn(emailId, "open", who, request, ctx);
 		}
 		return new Response(request.method === "HEAD" ? null : GIF, {
 			headers: {
@@ -209,25 +218,48 @@ export async function handleTracking(request: Request, ctx?: ExecutionContext) {
 	return new Response("Not found", { status: 404 });
 }
 
-/** The reader's time zone, from where they opened or clicked, kept on their contact. */
-async function learn(emailId: string, request: Request, ctx?: ExecutionContext) {
+/**
+ * The reader's time zone, from where they opened or clicked, kept on their contact: «each person's
+ * own time» sends by it. A machine's is its data center's, so it isn't kept.
+ */
+async function learn(
+	emailId: string,
+	kind: "open" | "click",
+	who: Who,
+	request: Request,
+	ctx?: ExecutionContext,
+) {
 	const tz = (request as Request & { cf?: { timezone?: string } }).cf?.timezone;
 	if (!validZone(tz)) return;
-	const work = learnTimezone(emailId, tz).catch((error) =>
+	const work = learnTimezone(emailId, tz, { kind, who }).catch((error) =>
 		console.error("tracking: time zone not kept", error),
 	);
 	if (ctx) ctx.waitUntil(work);
 	else await work;
 }
 
-export async function learnTimezone(emailId: string, tz: string) {
+export async function learnTimezone(
+	emailId: string,
+	tz: string,
+	from?: { kind: "open" | "click"; who: Who },
+) {
 	const e = await db
-		.select({ org: schema.emails.organization_id, to: schema.emails.to })
+		.select({
+			org: schema.emails.organization_id,
+			to: schema.emails.to,
+			delivered_at: schema.emails.delivered_at,
+			sent_at: schema.emails.sent_at,
+		})
 		.from(schema.emails)
 		.where(eq(schema.emails.id, emailId))
 		.get();
 	const to = e?.to[0];
 	if (!e || !to) return;
+	if (
+		from &&
+		classify({ ...from.who, kind: from.kind, at: from.who.timestamp }, e).actor === "automatic"
+	)
+		return;
 	const c = schema.contacts;
 	// Setting a fixed timezone is safe to repeat, so a transient D1 error is retried.
 	await retrying(() =>
@@ -244,7 +276,7 @@ export async function learnTimezone(emailId: string, tz: string) {
 	);
 }
 
-type Who = { timestamp: string; ipAddress?: string; userAgent?: string };
+type Who = { timestamp: string; ipAddress?: string; userAgent?: string; prefetch?: boolean };
 const mail = (emailId: string) => ({ tags: { mailroom_id: [emailId] } });
 const click = (emailId: string, link: string, who: Who) => ({
 	eventType: "Click",
@@ -354,6 +386,26 @@ export async function addTrackingHost(organizationId: string, id: string, prefix
 		);
 	const hostname = `${prefix}.${d.name}`;
 	if (hostname.length > 253) throw validation("This domain is too long for a tracking host");
+	const ownHost = (() => {
+		try {
+			return baseUrl() ? new URL(baseUrl()).hostname.toLowerCase() : "";
+		} catch {
+			return "";
+		}
+	})();
+	if (ownHost && hostname === ownHost)
+		throw new ApiError(409, "tracking_host_taken", "That hostname is Mailroom's own address");
+	const taken = await db
+		.select({ id: schema.domains.id })
+		.from(schema.domains)
+		.where(and(eq(schema.domains.tracking_host, hostname), ne(schema.domains.id, d.id)))
+		.get();
+	if (taken)
+		throw new ApiError(
+			409,
+			"tracking_host_taken",
+			`${hostname} is already used by another domain`,
+		);
 	let ch: CustomHostname;
 	try {
 		ch = await cf<CustomHostname>("POST", "/custom_hostnames", {
@@ -399,6 +451,7 @@ export async function addTrackingHost(organizationId: string, id: string, prefix
 		})
 		.where(eq(schema.domains.id, id));
 	forgetOrg(organizationId);
+	forgetHosts();
 	return checkTrackingHost(organizationId, id);
 }
 
@@ -417,7 +470,10 @@ export async function checkTrackingHost(organizationId: string, id: string) {
 		.update(schema.domains)
 		.set({ tracking_status: status, tracking_checked_at: iso() })
 		.where(eq(schema.domains.id, id));
-	if (status !== d.tracking_status) forgetOrg(organizationId);
+	if (status !== d.tracking_status) {
+		forgetOrg(organizationId);
+		forgetHosts();
+	}
 	return { ...d, tracking_status: status, tracking_checked_at: iso() };
 }
 
@@ -436,6 +492,7 @@ export async function removeTrackingHost(organizationId: string, id: string) {
 		})
 		.where(eq(schema.domains.id, id));
 	forgetOrg(organizationId);
+	forgetHosts();
 }
 
 /** Removes a domain's custom hostname and route at Cloudflare (gone already is fine). */

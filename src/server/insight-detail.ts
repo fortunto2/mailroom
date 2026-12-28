@@ -1,7 +1,8 @@
 import { and, desc, eq, gte, isNotNull, lt, type SQL, sql } from "drizzle-orm";
 import { PROVIDER_LABEL, PROVIDERS, type Provider, providerOf } from "../lib/providers";
 import { db, schema } from "./db";
-import { groupStats, LATENCY_SAMPLE, percentile, SLOW_SECONDS } from "./insights";
+import { clickedByPerson, HUMAN_COUNTS, openedByPerson } from "./human";
+import { groupStats, LATENCY_SAMPLE, NO_EMAILS, percentile, SLOW_SECONDS } from "./insights";
 import { inScope, providerCondition, rate, type Scope, tagCondition } from "./queries";
 import { dayRange, iso, lastDays } from "./time";
 
@@ -51,6 +52,7 @@ const COUNTS = {
 	complained: sql<number>`COUNT(${e.complained_at})`,
 	opened: sql<number>`COUNT(${e.opened_at})`,
 	clicked: sql<number>`COUNT(${e.clicked_at})`,
+	...HUMAN_COUNTS,
 };
 
 /** How many minutes the time zone is ahead of UTC today (Mexico keeps one offset all year). */
@@ -59,9 +61,16 @@ function offsetMinutes(now: number) {
 	return Math.round((Date.parse(`${today}T00:00:00Z`) - Date.parse(dayRange(today)[0])) / 60_000);
 }
 
+/** Strips a display name like `"@team" <a@b.com>` to `a@b.com` before extracting the domain. */
+const angleOrRaw = (col: SQL) =>
+	sql`CASE WHEN instr(${col}, '<') > 0 THEN substr(${col}, instr(${col}, '<') + 1) ELSE ${col} END`;
+const domainOfExpr = (col: SQL) => {
+	const addr = angleOrRaw(col);
+	return sql<string>`lower(rtrim(substr(${addr}, instr(${addr}, '@') + 1), '> '))`;
+};
 /** The first recipient's domain, without a display name's closing bracket. */
-const firstTo = sql`lower(rtrim(substr(json_extract(${e.to}, '$[0]'), instr(json_extract(${e.to}, '$[0]'), '@') + 1), '> '))`;
-const fromDomain = sql<string>`lower(rtrim(substr(${e.from}, instr(${e.from}, '@') + 1), '> '))`;
+const firstTo = domainOfExpr(sql`json_extract(${e.to}, '$[0]')`);
+const fromDomain = domainOfExpr(sql`${e.from}`);
 
 /** Time-to-inbox buckets, in seconds: what someone waiting for a code would feel. */
 export const BUCKETS = [
@@ -137,13 +146,14 @@ export async function insightDetail(
 				.groupBy(sql`1, 2`)
 				.orderBy(sql`3 DESC`)
 				.limit(8),
+			// When people open: a machine's opens come with the delivery, whatever the hour.
 			db
 				.select({
-					hour: sql<number>`CAST(strftime('%H', ${e.opened_at}, ${offset}) AS INTEGER)`,
+					hour: sql<number>`CAST(strftime('%H', ${openedByPerson}, ${offset}) AS INTEGER)`,
 					n: sql<number>`COUNT(*)`,
 				})
 				.from(e)
-				.where(and(current, isNotNull(e.opened_at)))
+				.where(and(current, sql`${openedByPerson} IS NOT NULL`))
 				.groupBy(sql`1`),
 			// Time to inbox (broadcasts aside: they go out at the sending rate) and to the first open.
 			db
@@ -152,7 +162,7 @@ export async function insightDetail(
 					seconds: sql<number>`(julianday(${e.delivered_at}) - julianday(${e.sent_at})) * 86400.0`,
 					toOpen: sql<
 						number | null
-					>`CASE WHEN ${e.opened_at} IS NULL THEN NULL ELSE (julianday(${e.opened_at}) - julianday(${e.delivered_at})) * 86400.0 END`,
+					>`CASE WHEN ${openedByPerson} IS NULL THEN NULL ELSE (julianday(${openedByPerson}) - julianday(${e.delivered_at})) * 86400.0 END`,
 				})
 				.from(e)
 				.where(and(current, isNotNull(e.delivered_at), sql`${e.broadcast_id} IS NULL`))
@@ -165,8 +175,8 @@ export async function insightDetail(
 					subject: e.subject,
 					status: e.status,
 					created_at: e.created_at,
-					opened_at: e.opened_at,
-					clicked_at: e.clicked_at,
+					opened_at: openedByPerson,
+					clicked_at: clickedByPerson,
 				})
 				.from(e)
 				.where(current)
@@ -174,7 +184,7 @@ export async function insightDetail(
 				.limit(6),
 		]);
 
-	const zero = { sent: 0, delivered: 0, bounced: 0, complained: 0, opened: 0, clicked: 0 };
+	const zero = { ...NO_EMAILS };
 	const n = (v: unknown) => Number(v) || 0;
 	const now_ = groupStats(totals ?? zero);
 	const prev = groupStats(previous ?? zero);
@@ -191,6 +201,8 @@ export async function insightDetail(
 			complained: n(r?.complained),
 			opened: n(r?.opened),
 			clicked: n(r?.clicked),
+			human_opened: n(r?.human_opened),
+			human_clicked: n(r?.human_clicked),
 		};
 	});
 
@@ -216,9 +228,9 @@ export async function insightDetail(
 
 	const seconds = sample.map((r) => Math.max(0, n(r.seconds))).sort((a, b) => a - b);
 	const toOpen = sample
-		.map((r) => r.toOpen)
-		.filter((v): v is number => v !== null && v !== undefined)
-		.map((v) => Math.max(0, Number(v)))
+		.map((r) => (r.toOpen === null || r.toOpen === undefined ? Number.NaN : Number(r.toOpen)))
+		.filter((v) => Number.isFinite(v))
+		.map((v) => Math.max(0, v))
 		.sort((a, b) => a - b);
 	const latencyBy = new Map<Provider, number[]>();
 	for (const r of sample) {
@@ -253,7 +265,7 @@ export async function insightDetail(
 				const count = seconds.filter((s) => s > min && s <= b.max).length;
 				return { label: b.label, count, share: rate(count, seconds.length) };
 			}),
-			/** From delivery to the first open, of those opened. */
+			/** From delivery to the first open by a person, of those opened. */
 			toOpen: { count: toOpen.length, median: percentile(toOpen, 0.5) },
 		},
 		byProvider: PROVIDERS.flatMap((p) => {

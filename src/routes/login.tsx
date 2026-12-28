@@ -15,6 +15,7 @@ import { authClient } from "@/lib/auth-client";
 import { forgetMe } from "@/lib/me";
 import { handleOfPath } from "@/lib/org-path";
 import { usePasskeySignIn } from "@/lib/passkeys";
+import { safeNextPath } from "@/lib/safe-url";
 import { repinFromAddress } from "@/lib/tab-org";
 
 export const Route = createFileRoute("/login")({
@@ -73,7 +74,7 @@ function Login() {
 					organizationId: r.data.member.organizationId,
 				});
 		}
-		const to = next?.startsWith("/") && !next.startsWith("//") ? next : "/";
+		const to = safeNextPath(next);
 		// Back to an organization's address (/k7x2m9/emails): a full load opens it as that
 		// organization's tab. Anything else: this tab's organization is the session's again (an
 		// invitation just accepted, or someone else signed in).
@@ -98,7 +99,8 @@ function Login() {
 		setGoogleBusy(true);
 		const back = new URLSearchParams({ google: "1" });
 		if (invitation) back.set("invitation", invitation);
-		if (next) back.set("next", next);
+		const safeNext = next ? safeNextPath(next, "") : "";
+		if (safeNext) back.set("next", safeNext);
 		const r = await authClient.signIn.social({
 			provider: "google",
 			callbackURL: `/login?${back}`,
@@ -169,7 +171,14 @@ function Login() {
 		await done();
 	}
 
+	// Without a sender nothing is emailed: codes are only in the Worker's logs (system-email.ts).
+	const emailed = options.codesGoTo === "inbox";
+
 	async function forgotPassword() {
+		if (!emailed)
+			return setError(
+				"This Mailroom can't email a reset link yet. Sign in with a code instead, then set a new password in Account.",
+			);
 		if (!email.trim()) return setError("Enter your email first.");
 		setError(null);
 		setBusy("reset");
@@ -192,7 +201,9 @@ function Login() {
 					? "Only people invited to an organization can sign in."
 					: step === "two-factor"
 						? "Codes change every 30 seconds. Each backup code works once."
-						: "Can't find it? Check your spam folder, or send a new code."
+						: emailed
+							? "Can't find it? Check your spam folder, or send a new code."
+							: "Only invited people and ADMIN_EMAILS get a code. To have codes emailed, set SYSTEM_FROM."
 			}
 		>
 			{step === "two-factor" ? (
@@ -250,7 +261,11 @@ function Login() {
 							? "Sign in with the address you were invited at."
 							: method === "password"
 								? "Sign in with your email and password."
-								: "We'll email you a code. No password needed."}
+								: emailed
+									? "We'll email you a code. No password needed."
+									: options.codesGoTo === "terminal"
+										? "This Mailroom can't send email yet, so your code shows in the terminal it runs in."
+										: "This Mailroom can't send email yet, so your code goes to its Worker's logs in Cloudflare."}
 					</AuthTitle>
 					<form
 						onSubmit={method === "password" ? signInWithPassword : sendCode}
@@ -356,14 +371,34 @@ function Login() {
 				</>
 			) : (
 				<>
-					<AuthTitle
-						align="start"
-						title="Check your email"
-					>
-						We sent a 6-digit code to{" "}
-						<span className="font-medium text-foreground">{email}</span>. It works for
-						10 minutes.
-					</AuthTitle>
+					{emailed ? (
+						<AuthTitle
+							align="start"
+							title="Check your email"
+						>
+							We sent a 6-digit code to{" "}
+							<span className="font-medium text-foreground">{email}</span>. It works
+							for 10 minutes.
+						</AuthTitle>
+					) : (
+						<AuthTitle
+							align="start"
+							title={
+								options.codesGoTo === "terminal"
+									? "Look in the terminal"
+									: "Look in the Worker's logs"
+							}
+						>
+							If <span className="font-medium text-foreground">{email}</span> can sign
+							in, its 6-digit code is{" "}
+							{options.codesGoTo === "terminal" ? (
+								"printed in the terminal Mailroom runs in"
+							) : (
+								<>in Cloudflare, under Workers &amp; Pages › your Worker › Logs</>
+							)}
+							. It works for 10 minutes.
+						</AuthTitle>
+					)}
 					<div className="flex flex-col gap-4">
 						<Field data-invalid={!!error || undefined}>
 							<InputOTP

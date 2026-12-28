@@ -29,10 +29,11 @@ import {
 import { toast } from "sonner";
 import { AnswerMenu } from "@/components/answer-menu";
 import { Confirm } from "@/components/confirm";
+import { FOUND_RING, Found, useFind, useIsFound, useJump } from "@/components/inbox/found";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import { sendChatFileFn } from "@/functions/chat";
+import { chatLinesFromFn, retryChatDeliveryFn, sendChatFileFn } from "@/functions/chat";
 import type { getConversationFn } from "@/functions/inboxes";
 import {
 	deleteConversationDraftFn,
@@ -122,10 +123,15 @@ function LinkedParts({ parts, mine }: { parts: ReplyPart[]; mine: boolean }) {
 							key={key}
 							className="font-semibold"
 						>
-							{p.text}
+							<Found text={p.text} />
 						</strong>
 					);
-				if (p.kind === "italic") return <em key={key}>{p.text}</em>;
+				if (p.kind === "italic")
+					return (
+						<em key={key}>
+							<Found text={p.text} />
+						</em>
+					);
 				if (p.kind === "link")
 					return (
 						<a
@@ -135,7 +141,7 @@ function LinkedParts({ parts, mine }: { parts: ReplyPart[]; mine: boolean }) {
 							rel="noreferrer noopener"
 							className="underline underline-offset-2"
 						>
-							{p.text}
+							<Found text={p.text} />
 						</a>
 					);
 				if (p.kind === "heading")
@@ -164,7 +170,12 @@ function LinkedParts({ parts, mine }: { parts: ReplyPart[]; mine: boolean }) {
 							<code>{p.text}</code>
 						</pre>
 					);
-				return p.text;
+				return (
+					<Found
+						key={key}
+						text={p.text}
+					/>
+				);
 			})}
 		</>
 	);
@@ -274,6 +285,7 @@ export function ChatThread({
 	conversation: c,
 	canReply,
 	onLive,
+	onReload,
 	embedded = false,
 	notes = [],
 	onDeleteNote,
@@ -282,6 +294,8 @@ export function ChatThread({
 	conversation: Conversation;
 	canReply: boolean;
 	onLive?: (live: Live) => void;
+	/** Loads the conversation again (the route, unless whoever shows it holds it). */
+	onReload?: () => Promise<void> | void;
 	/** Fill parent flex container (used inside the 3-pane Inbox workspace). */
 	embedded?: boolean;
 	/** Internal notes interleaved chronologically in the chat stream. */
@@ -295,6 +309,12 @@ export function ChatThread({
 	}) => ReactNode;
 }) {
 	const router = useRouter();
+	const reloadRef = useRef(onReload);
+	reloadRef.current = onReload;
+	const reload = useCallback(
+		async () => (reloadRef.current ? reloadRef.current() : router.invalidate()),
+		[router],
+	);
 	const navigate = useNavigate();
 	const sketching = useSketching();
 	const fromProps = useMemo(
@@ -331,9 +351,10 @@ export function ChatThread({
 		{ lines: fromProps, seenAt: c.visitor?.seen_at ?? null },
 		{
 			line: (l) => {
+				// The same line again: how its delivery went.
 				setLines((now) =>
 					now.some((x) => x.id === l.id)
-						? now
+						? now.map((x) => (x.id === l.id ? l : x))
 						: [...now, l].sort((a, b) => a.at.localeCompare(b.at)),
 				);
 				// Read here while it's on screen: the team isn't emailed about it.
@@ -344,7 +365,7 @@ export function ChatThread({
 					}, 1500);
 				}
 			},
-			status: () => void router.invalidate(),
+			status: () => void reload(),
 			deleted: () => {
 				toast("This chat was deleted");
 				void navigate({ to: "/received" });
@@ -363,6 +384,30 @@ export function ChatThread({
 		const el = list.current;
 		if (el && pinned.current) el.scrollTop = el.scrollHeight;
 	}, [count, typing?.text]);
+
+	// Opened from a search: to the message it found, which may be before the lines loaded.
+	const { message: wanted } = useFind();
+	const asked = useRef<string | null>(null);
+	const missing =
+		!!wanted &&
+		!sketching &&
+		![...lines, ...inbound, ...notes].some((x) => x.id === wanted) &&
+		convIdRef.current === c.id;
+	useEffect(() => {
+		if (!missing || !wanted || asked.current === wanted) return;
+		asked.current = wanted;
+		chatLinesFromFn({ data: { conversation: c.id, line: wanted } })
+			.then((from) =>
+				setLines((now) => {
+					const have = new Set(now.map((l) => l.id));
+					return [...now, ...from.filter((l) => !have.has(l.id))].sort((a, b) =>
+						a.at.localeCompare(b.at),
+					);
+				}),
+			)
+			.catch(() => {});
+	}, [missing, wanted, c.id]);
+	useJump(list, c.id);
 
 	const lastTeam = [...lines]
 		.reverse()
@@ -420,7 +465,7 @@ export function ChatThread({
 							),
 						);
 						// File upload without an inline ChatLine: fall back to router refresh if WS is down.
-						if (!live.connected) void router.invalidate();
+						if (!live.connected) void reload();
 						setTimeout(() => {
 							setPending((now) => now.filter((x) => x.client_id !== p.client_id));
 						}, 6000);
@@ -432,7 +477,7 @@ export function ChatThread({
 							error.status === 409 &&
 							p.client_id.startsWith("draft:")
 						) {
-							setTimeout(() => void router.invalidate(), 2500);
+							setTimeout(() => void reload(), 2500);
 							setTimeout(() => {
 								setPending((now) => now.filter((x) => x.client_id !== p.client_id));
 							}, 6000);
@@ -448,7 +493,7 @@ export function ChatThread({
 			};
 			attempt();
 		},
-		[live.connected, router],
+		[live.connected, reload],
 	);
 
 	// Drafts being sent from here: their card goes at once and can't be sent twice.
@@ -464,7 +509,7 @@ export function ChatThread({
 			const r = await sendConversationReplyFn({
 				data: { conversation: c.id, text, client_id, ...(draft ? { draft } : {}) },
 			});
-			if (draft) void router.invalidate();
+			if (draft) void reload();
 			const line: ChatLine | undefined =
 				"channel" in r && r.channel === "chat" && r.author
 					? {
@@ -481,10 +526,30 @@ export function ChatThread({
 							via: "dashboard",
 							sent_by: r.sent_by ?? null,
 							emailed_at: null,
+							delivery: r.delivery ?? null,
 						}
 					: undefined;
 			return { id: r.id, line };
 		});
+	};
+
+	const retryingLines = useRef<Set<string>>(new Set());
+
+	/** Sends again what WhatsApp or Telegram didn't deliver. */
+	const resend = async (line: ChatLine) => {
+		if (retryingLines.current.has(line.id)) return;
+		retryingLines.current.add(line.id);
+		const put = (l: ChatLine) => setLines((now) => now.map((x) => (x.id === l.id ? l : x)));
+		put({ ...line, delivery: { state: "sending", error: null, at: null } });
+		try {
+			const out = await retryChatDeliveryFn({ data: { conversation: c.id, line: line.id } });
+			if (out) put(out);
+		} catch (error) {
+			put(line);
+			toast.error(await errorMessage(error));
+		} finally {
+			retryingLines.current.delete(line.id);
+		}
 	};
 
 	const drafts = c.timeline.filter(
@@ -575,6 +640,15 @@ export function ChatThread({
 											: `p-${it.p.client_id}`
 							}
 							className="contents"
+							data-message={
+								it.kind === "line"
+									? it.line.id
+									: it.kind === "email"
+										? it.email.id
+										: it.kind === "note"
+											? it.note.id
+											: undefined
+							}
 						>
 							{newDay && (
 								<div className="my-3 flex items-center gap-3 text-xs text-muted-foreground">
@@ -589,11 +663,17 @@ export function ChatThread({
 									first={first}
 									last={last}
 									seen={seen && lastTeam?.id === it.line.id}
+									onResend={canReply ? resend : undefined}
 								/>
 							) : it.kind === "email" ? (
 								<EmailIn email={it.email} />
 							) : it.kind === "note" ? (
-								<div className="my-2 rounded-xl border border-amber-500/30 bg-amber-500/[0.08] px-3.5 py-2.5 text-sm">
+								<div
+									className={cn(
+										"my-2 rounded-xl border border-amber-500/30 bg-amber-500/[0.08] px-3.5 py-2.5 text-sm",
+										wanted === it.note.id && FOUND_RING,
+									)}
+								>
 									<div className="mb-1 flex items-center gap-1.5 text-xs text-amber-900/80 dark:text-amber-200/80">
 										<StickyNote className="size-3.5 shrink-0" />
 										<span className="font-medium">
@@ -615,7 +695,9 @@ export function ChatThread({
 										)}
 									</div>
 									<p className="whitespace-pre-wrap break-words text-foreground">
-										<Ph>{it.note.text}</Ph>
+										<Ph>
+											<Found text={it.note.text} />
+										</Ph>
 									</p>
 								</div>
 							) : (
@@ -660,6 +742,7 @@ export function ChatThread({
 							draft={d}
 							canReply={canReply}
 							onSend={(text) => sendText(text, d.id)}
+							onReload={reload}
 						/>
 					))}
 				</div>
@@ -710,21 +793,30 @@ function Avatar({ author }: { author: ChatLine["author"] }) {
 	);
 }
 
+const safeAssetUrl = (url: string | null | undefined): string | undefined => {
+	if (!url) return undefined;
+	const trimmed = url.trim();
+	if (/^https?:\/\//i.test(trimmed) || (trimmed.startsWith("/") && !trimmed.startsWith("//")))
+		return trimmed;
+	return undefined;
+};
+
 function Files({ files, mine }: { files: ChatLine["files"]; mine: boolean }) {
 	if (!files.length) return null;
 	return (
 		<div className={cn("flex flex-wrap gap-2", mine ? "justify-end" : "justify-start")}>
-			{files.map((f) =>
-				f.image && f.url ? (
+			{files.map((f) => {
+				const href = safeAssetUrl(f.url);
+				return f.image && href ? (
 					<a
 						key={f.id}
-						href={f.url}
+						href={href}
 						target="_blank"
-						rel="noreferrer"
+						rel="noopener noreferrer"
 						className="block overflow-hidden rounded-xl border border-border/70"
 					>
 						<img
-							src={f.url}
+							src={href}
 							alt={f.filename}
 							className="max-h-60 max-w-[min(260px,100%)] object-cover"
 							loading="lazy"
@@ -733,9 +825,9 @@ function Files({ files, mine }: { files: ChatLine["files"]; mine: boolean }) {
 				) : (
 					<a
 						key={f.id}
-						href={f.url ?? undefined}
+						href={href}
 						target="_blank"
-						rel="noreferrer"
+						rel="noopener noreferrer"
 						className="flex max-w-[min(260px,100%)] items-center gap-2 rounded-xl border border-border/70 bg-background px-3 py-2 text-sm hover:bg-muted/60"
 					>
 						<FileText className="size-4 shrink-0 text-muted-foreground" />
@@ -744,8 +836,8 @@ function Files({ files, mine }: { files: ChatLine["files"]; mine: boolean }) {
 							{Math.max(1, Math.round(f.size / 1024))} KB
 						</span>
 					</a>
-				),
-			)}
+				);
+			})}
 		</div>
 	);
 }
@@ -755,12 +847,15 @@ function Bubble({
 	first,
 	last,
 	seen,
+	onResend,
 }: {
 	line: ChatLine;
 	first: boolean;
 	last: boolean;
 	seen: boolean;
+	onResend?: (line: ChatLine) => void;
 }) {
+	const isFound = useIsFound(l.id);
 	if (l.author.type === "system")
 		return (
 			<p className="my-2 text-center text-xs text-muted-foreground">
@@ -768,6 +863,7 @@ function Bubble({
 			</p>
 		);
 	const mine = l.author.type !== "visitor";
+	const undelivered = l.delivery?.state === "failed";
 	const name =
 		l.author.type === "visitor" ? (l.author.name ?? "Visitor") : (l.author.name ?? "Team");
 	return (
@@ -811,6 +907,7 @@ function Bubble({
 								: "bg-muted text-foreground",
 							mine ? (last ? "rounded-br-md" : "") : last ? "rounded-bl-md" : "",
 							l.author.type === "agent" && "bg-violet-600 text-white",
+							isFound && FOUND_RING,
 						)}
 					>
 						<Ph>
@@ -825,6 +922,28 @@ function Bubble({
 					files={l.files}
 					mine={mine}
 				/>
+				{undelivered && (
+					<div
+						role="status"
+						className="flex max-w-full flex-col items-end gap-0.5 px-1 text-right text-xs"
+					>
+						<span className="flex flex-wrap items-center justify-end gap-x-2 text-destructive">
+							Not delivered
+							{onResend && (
+								<button
+									type="button"
+									onClick={() => onResend(l)}
+									className="inline-flex items-center gap-1 py-1 font-medium underline underline-offset-2"
+								>
+									<RotateCcw className="size-3" /> Send again
+								</button>
+							)}
+						</span>
+						{l.delivery?.error && (
+							<span className="text-muted-foreground">{l.delivery.error}</span>
+						)}
+					</div>
+				)}
 				{last && (
 					<span className="flex flex-wrap items-center gap-1 px-1 text-[11px] text-muted-foreground tabular-nums">
 						{timeOf(l.at)}
@@ -841,7 +960,9 @@ function Bubble({
 								· <MailOpen className="size-3" /> also emailed
 							</span>
 						)}
+						{l.delivery?.state === "sending" && <span>· Sending…</span>}
 						{mine &&
+							(!l.delivery || l.delivery.state === "sent") &&
 							(seen ? (
 								<CheckCheck className="size-3.5 text-brand" />
 							) : (
@@ -941,12 +1062,13 @@ function DraftRow({
 	draft: d,
 	canReply,
 	onSend,
+	onReload,
 }: {
 	draft: Draft;
 	canReply: boolean;
 	onSend: (text: string) => void;
+	onReload: () => Promise<void>;
 }) {
-	const router = useRouter();
 	const [editing, setEditing] = useState(false);
 	const [text, setText] = useState(d.text ?? "");
 	return (
@@ -1011,7 +1133,7 @@ function DraftRow({
 							try {
 								await deleteConversationDraftFn({ data: { id: d.id } });
 								toast.success("Draft discarded");
-								await router.invalidate();
+								await onReload();
 							} catch (error) {
 								toast.error(await errorMessage(error));
 							}

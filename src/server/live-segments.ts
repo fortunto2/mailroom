@@ -1,7 +1,9 @@
 import { and, eq, inArray, isNotNull, type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
 import { batch, db, schema } from "./db";
+import { retrying } from "./db/retry";
 import { validation } from "./errors";
+import { CLICKED_BY_PERSON, OPENED_BY_PERSON } from "./human";
 import { iso } from "./time";
 
 /**
@@ -121,6 +123,14 @@ export type SegmentRules = z.infer<typeof segmentRules>;
 const ct = schema.contacts;
 const since = (d: number, now: number) => iso(now - d * 86_400_000);
 
+/** Parses a numeric rule value, refusing empty/whitespace or non-finite strings. */
+function numericValue(key: string, raw: string | undefined): number {
+	const value = (raw ?? "").trim();
+	const n = Number(value);
+	if (!value || !Number.isFinite(n)) throw validation(`${key}: "${raw ?? ""}" isn't a number`);
+	return n;
+}
+
 /** What a lead_score rule compares: the brand's score as SQL and its levels. */
 export type LeadScoreSql = { score: SQL; hot: number; warm: number };
 
@@ -153,14 +163,18 @@ export function compile(
 				return sql`(${v} IS NULL OR lower(CAST(${v} AS TEXT)) <> lower(${value}))`;
 			if (c.op === "contains")
 				return sql`instr(lower(CAST(${v} AS TEXT)), lower(${value})) > 0`;
-			const n = Number(value);
+			// An empty one was saved before checkRules refused it: zero, as it always counted.
+			const n = Number(value.trim());
 			if (!Number.isFinite(n)) throw validation(`${c.key}: "${value}" isn't a number`);
-			return c.op === "gt" ? sql`CAST(${v} AS REAL) > ${n}` : sql`CAST(${v} AS REAL) < ${n}`;
+			// Only compare actual numbers (JSON numbers or clean numeric strings): SQLite casts
+			// empty or non-numeric strings to 0.0, which would falsely match `< 10` or `> -1`.
+			// Read once in a subquery: D1 takes 100 parameters, and a segment has up to 20 rules.
+			return sql`EXISTS (SELECT 1 FROM (SELECT type AS t, trim(atom) AS v FROM json_each(${ct.properties}) WHERE key = ${c.key}) WHERE (t IN ('integer', 'real') OR (t = 'text' AND v <> '' AND (v GLOB '[0-9]*' OR v GLOB '-[0-9]*' OR v GLOB '+[0-9]*') AND v NOT GLOB '*[^0-9.+-]*' AND v NOT GLOB '*.*.*' AND substr(v, 2) NOT GLOB '*[+-]*')) AND CAST(v AS REAL) ${sql.raw(c.op === "gt" ? ">" : "<")} ${n})`;
 		}
 		case "email":
 			return c.op === "ends_with"
-				? sql`substr(${ct.email}, -${c.value.length}) = lower(${c.value})`
-				: sql`instr(${ct.email}, lower(${c.value})) > 0`;
+				? sql`substr(lower(${ct.email}), -${c.value.length}) = lower(${c.value})`
+				: sql`instr(lower(${ct.email}), lower(${c.value})) > 0`;
 		case "subscribed":
 			return eq(ct.unsubscribed, !c.value);
 		case "source":
@@ -181,11 +195,13 @@ export function compile(
 		case "engagement":
 			return null;
 		case "email_activity": {
+			// «Did» takes a person's open; «didn't» takes none at all, since one only a machine
+			// opened may well have been read (src/server/human.ts).
 			const col =
 				c.action === "opened"
-					? sql`AND opened_at IS NOT NULL`
+					? sql`AND ${sql.raw(c.did ? OPENED_BY_PERSON : "opened_at")} IS NOT NULL`
 					: c.action === "clicked"
-						? sql`AND clicked_at IS NOT NULL`
+						? sql`AND ${sql.raw(CLICKED_BY_PERSON)} IS NOT NULL`
 						: sql``;
 			const only = c.broadcast_id ? sql`AND broadcast_id = ${c.broadcast_id}` : sql``;
 			const count = sql`(SELECT COUNT(*) FROM emails WHERE organization_id = ${brand} AND recipient = ${ct.email} AND created_at >= ${since(c.days, now)} ${col} ${only})`;
@@ -197,7 +213,8 @@ export function compile(
 				c.key && c.value !== undefined
 					? sql`AND lower(CAST(json_extract(data, ${`$."${c.key}"`}) AS TEXT)) = lower(${c.value})`
 					: sql``;
-			const count = sql`(SELECT COUNT(*) FROM contact_events WHERE contact_id = ${ct.id} AND name = ${c.name} ${window} ${data})`;
+			// «+»: by contact, never through all of the brand's events of that name.
+			const count = sql`(SELECT COUNT(*) FROM contact_events WHERE +organization_id = ${brand} AND contact_id = ${ct.id} AND name = ${c.name} ${window} ${data})`;
 			return c.did ? sql`${count} >= ${c.min ?? 1}` : sql`${count} = 0`;
 		}
 		case "poll":
@@ -234,7 +251,7 @@ export function compile(
 										? sql`AND score = ${v}`
 										: sql``;
 			// Their latest answer to it.
-			return sql`EXISTS (SELECT 1 FROM survey_responses WHERE id = (SELECT id FROM survey_responses WHERE contact_id = ${ct.id} AND survey_id = ${c.survey_id} ORDER BY updated_at DESC LIMIT 1) ${answer} ${window})`;
+			return sql`EXISTS (SELECT 1 FROM survey_responses WHERE organization_id = ${brand} AND id = (SELECT id FROM survey_responses WHERE organization_id = ${brand} AND contact_id = ${ct.id} AND survey_id = ${c.survey_id} ORDER BY updated_at DESC LIMIT 1) ${answer} ${window})`;
 		}
 		case "chatted": {
 			const window = c.days ? sql`AND created_at >= ${since(c.days, now)}` : sql``;
@@ -244,9 +261,11 @@ export function compile(
 	}
 }
 
-/** Checks the rules name things of this brand (topics, segments that aren't live). */
+/** Checks the rules name things of this brand (topics, segments that aren't live, broadcasts, surveys). */
 export async function checkRules(brand: string, raw: unknown, selfId?: string) {
 	const rules = segmentRules.parse(raw);
+	for (const c of rules.conditions)
+		if (c.type === "property" && (c.op === "gt" || c.op === "lt")) numericValue(c.key, c.value);
 	const segs = rules.conditions.filter((c) => c.type === "segment").map((c) => c.segment_id);
 	const topics = rules.conditions.filter((c) => c.type === "topic").map((c) => c.topic_id);
 	if (segs.length) {
@@ -284,12 +303,31 @@ export async function checkRules(brand: string, raw: unknown, selfId?: string) {
 		if (rows.length < new Set(surveys).size)
 			throw validation("A rule names a survey this brand doesn't have");
 	}
+	const broadcasts = [
+		...rules.conditions.filter((c) => c.type === "poll").map((c) => c.broadcast_id),
+		...rules.conditions.flatMap((c) =>
+			c.type === "email_activity" && c.broadcast_id ? [c.broadcast_id] : [],
+		),
+	];
+	if (broadcasts.length) {
+		const rows = await db
+			.select({ id: schema.broadcasts.id })
+			.from(schema.broadcasts)
+			.where(
+				and(
+					eq(schema.broadcasts.organization_id, brand),
+					inArray(schema.broadcasts.id, broadcasts),
+				),
+			);
+		if (rows.length < new Set(broadcasts).size)
+			throw validation("A rule names a broadcast this brand doesn't have");
+	}
 	return rules;
 }
 
 const MAX_MEMBERS = 250_000;
-/** Rows of contact_segments per insert: 3 parameters each, under D1's 100-parameter limit. */
-const JOIN_ROWS = 33;
+/** Rows of contact_segments per insert: 3 parameters each, safely under D1's 100-parameter limit. */
+const JOIN_ROWS = Math.floor(95 / 3);
 /** IDs per DELETE ... WHERE segment_id = ? AND contact_id IN (...): under D1's 100-parameter limit. */
 const LEAVE_IDS = 90;
 /** Statements per D1 batch call. */
@@ -324,13 +362,16 @@ export async function matching(brand: string, rules: SegmentRules, now = Date.no
 			.limit(MAX_MEMBERS);
 	// Engagement is scored in code: over the rule-matched contacts (all), or everyone (any).
 	const base = rules.match === "all" ? await select(where) : await select(null);
-	const { engagementOf } = await import("./engagement");
+	const { engagementStats, scoreOf } = await import("./engagement");
+	// Stay under D1's 100-parameter limit: small sets pass addresses, larger sets aggregate the brand once.
+	const stats = base.length
+		? await engagementStats(brand, {
+				...(base.length <= 90 ? { addresses: base.map((c) => c.email) } : {}),
+				now,
+			})
+		: new Map();
 	const scored = new Map<string, string>();
-	for (let i = 0; i < base.length; i += 2000) {
-		const chunk = base.slice(i, i + 2000);
-		const m = await engagementOf(brand, chunk);
-		for (const [id, e] of m) scored.set(id, e.level);
-	}
+	for (const c of base) scored.set(c.id, scoreOf(stats.get(c.email.toLowerCase()), now).level);
 	const fits = (id: string) =>
 		rules.match === "all"
 			? engagement.every((e) => e.levels.includes(scored.get(id) as never))
@@ -353,7 +394,7 @@ export async function previewRules(brand: string, raw: unknown, now = Date.now()
 					last_name: ct.last_name,
 				})
 				.from(ct)
-				.where(inArray(ct.id, ids.slice(0, 8)))
+				.where(and(eq(ct.organization_id, brand), inArray(ct.id, ids.slice(0, 8))))
 		: [];
 	return { count: ids.length, sample };
 }
@@ -368,6 +409,19 @@ export async function refreshSegment(
 ) {
 	if (!s.rules) return { joined: 0, left: 0 };
 	const want = new Set(await matching(s.organization_id, s.rules, now));
+	// Make sure it wasn't deleted or turned back into a static list while matching ran.
+	const stillLive = await db
+		.select({ id: schema.segments.id })
+		.from(schema.segments)
+		.where(
+			and(
+				eq(schema.segments.id, s.id),
+				eq(schema.segments.organization_id, s.organization_id),
+				isNotNull(schema.segments.rules),
+			),
+		)
+		.get();
+	if (!stillLive) return { joined: 0, left: 0 };
 	const cs = schema.contactSegments;
 	const have = new Set(
 		(await db.select({ id: cs.contact_id }).from(cs).where(eq(cs.segment_id, s.id))).map(
@@ -391,8 +445,10 @@ export async function refreshSegment(
 				)
 				.onConflictDoNothing(),
 		);
-	for (let i = 0; i < insertStmts.length; i += BATCH_STATEMENTS)
-		await batch(insertStmts.slice(i, i + BATCH_STATEMENTS));
+	for (let i = 0; i < insertStmts.length; i += BATCH_STATEMENTS) {
+		const part = insertStmts.slice(i, i + BATCH_STATEMENTS);
+		await retrying(() => batch(part));
+	}
 	const deleteStmts = [];
 	for (let i = 0; i < left.length; i += LEAVE_IDS)
 		deleteStmts.push(
@@ -405,12 +461,25 @@ export async function refreshSegment(
 					),
 				),
 		);
-	for (let i = 0; i < deleteStmts.length; i += BATCH_STATEMENTS)
-		await batch(deleteStmts.slice(i, i + BATCH_STATEMENTS));
-	await db.update(schema.segments).set({ refreshed_at: at }).where(eq(schema.segments.id, s.id));
+	for (let i = 0; i < deleteStmts.length; i += BATCH_STATEMENTS) {
+		const part = deleteStmts.slice(i, i + BATCH_STATEMENTS);
+		await retrying(() => batch(part));
+	}
+	await retrying(() =>
+		db
+			.update(schema.segments)
+			.set({ refreshed_at: at })
+			.where(
+				and(
+					eq(schema.segments.id, s.id),
+					eq(schema.segments.organization_id, s.organization_id),
+					isNotNull(schema.segments.rules),
+				),
+			),
+	);
 	if (joined.length) {
-		const { onSegmentJoined } = await import("./automations");
-		// Only when someone set an automation on it: most live segments have none.
+		const { onSegmentJoinedMany } = await import("./automations");
+		// Only when someone set a segment.joined automation on it: most live segments have none.
 		const hasAutomation = await db
 			.select({ id: schema.automations.id })
 			.from(schema.automations)
@@ -418,13 +487,13 @@ export async function refreshSegment(
 				and(
 					eq(schema.automations.organization_id, s.organization_id),
 					eq(schema.automations.status, "active"),
+					sql`json_extract(${schema.automations.trigger}, '$.type') = 'segment.joined'`,
 					sql`json_extract(${schema.automations.trigger}, '$.segment_id') = ${s.id}`,
 				),
 			)
 			.get();
 		if (hasAutomation)
-			for (const id of joined.slice(0, 5000))
-				await onSegmentJoined(s.organization_id, id, s.id, now);
+			await onSegmentJoinedMany(s.organization_id, joined.slice(0, 5000), s.id, now);
 	}
 	return { joined: joined.length, left: left.length };
 }

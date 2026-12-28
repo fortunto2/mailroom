@@ -1,5 +1,5 @@
 import { eq } from "drizzle-orm";
-import { z } from "zod";
+import { claimInput, messageUpdateInput, ruleOrderInput } from "./api-inputs";
 import type { KeyAuth } from "./api-keys";
 import { brandIds, brandIn } from "./brands";
 import {
@@ -12,10 +12,10 @@ import {
 	getConversation,
 	getMessage,
 	listConversations,
+	listMessages,
 	markMessage,
 	type Sender,
 	saveDraft,
-	searchMessages,
 	sendReply,
 	unsendReply,
 	updateConversation,
@@ -23,6 +23,7 @@ import {
 import { db, schema } from "./db";
 import { kickDispatcher, rateGate } from "./dispatcher";
 import { ApiError, validation } from "./errors";
+import { searchMessages } from "./inbox-search";
 import {
 	addNote,
 	assignees,
@@ -58,6 +59,7 @@ import {
 	listCredentials,
 	listInboxes,
 	logInbox,
+	need,
 	revokeCredential,
 	rotateCredential,
 	updateCredential,
@@ -250,12 +252,7 @@ export const agentRoutes: [string, RegExp, Handler][] = [
 		"POST",
 		/^\/conversations\/(?<id>[^/]+)\/claim$/,
 		async (req, actor, p) => {
-			const v = z
-				.object({
-					minutes: z.number().int().min(1).max(240).optional(),
-					force: z.boolean().optional(),
-				})
-				.parse(await body(req));
+			const v = claimInput.parse(await body(req));
 			return json(await claimConversation(actor, p.id as string, v));
 		},
 	],
@@ -269,8 +266,10 @@ export const agentRoutes: [string, RegExp, Handler][] = [
 		"GET",
 		/^\/conversations\/(?<id>[^/]+)\/notes$/,
 		async (_req, actor, p) => {
+			if (actor.type === "agent") need(actor, "notes");
 			const { c } = await conversationFor(actor, p.id as string);
-			return json({ object: "list", data: (await listNotes(c.id)).map(noteView) });
+			const notes = await listNotes(c.id);
+			return json({ object: "list", data: notes.map(noteView) });
 		},
 	],
 	[
@@ -408,13 +407,31 @@ export const agentRoutes: [string, RegExp, Handler][] = [
 			);
 		},
 	],
+	// Everything anyone wrote: received emails, replies sent, chat lines and notes.
+	[
+		"GET",
+		/^\/messages\/search$/,
+		async (_req, actor, _p, url) => {
+			const query = url.searchParams.get("q");
+			if (!query?.trim()) throw validation("q: what to look for");
+			return json({
+				object: "list",
+				...(await searchMessages(actor, {
+					query,
+					inbox: url.searchParams.get("inbox"),
+					after: url.searchParams.get("after"),
+					limit: num(url, "limit"),
+				})),
+			});
+		},
+	],
 	[
 		"GET",
 		/^\/messages$/,
 		async (_req, actor, _p, url) =>
 			json({
 				object: "list",
-				...(await searchMessages(actor, {
+				...(await listMessages(actor, {
 					inbox: url.searchParams.get("inbox"),
 					query: url.searchParams.get("q"),
 					from: url.searchParams.get("from"),
@@ -439,7 +456,7 @@ export const agentRoutes: [string, RegExp, Handler][] = [
 		"PATCH",
 		/^\/messages\/(?<id>[^/]+)$/,
 		async (req, actor, p) => {
-			const v = z.object({ read: z.boolean() }).parse(await body(req));
+			const v = messageUpdateInput.parse(await body(req));
 			return json({
 				object: "message",
 				...(await markMessage(actor, p.id as string, v.read)),
@@ -703,7 +720,7 @@ adminRoutes.push(
 		/^\/inboxes\/(?<id>[^/]+)\/rules\/order$/,
 		async (req, auth, p) => {
 			const inbox = await inboxFor(await keyActor(auth), p.id as string);
-			const v = z.object({ ids: z.array(z.string()).max(200) }).parse(await body(req));
+			const v = ruleOrderInput.parse(await body(req));
 			await orderRules(inbox, v.ids);
 			return json({ object: "list", data: (await listRules(inbox.id)).map(ruleView) });
 		},

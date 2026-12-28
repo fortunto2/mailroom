@@ -7,14 +7,14 @@
 import { eq } from "drizzle-orm";
 import { fill, htmlToText } from "../lib/template-fill";
 import { bareAddress } from "./aws/mime";
+import { htmlFor, personAt } from "./block-conditions";
 import { type Broadcast, escapeHtml } from "./broadcasts";
-import { contactValuesAt } from "./contacts";
 import { db, schema } from "./db";
 import { kickDispatcher, rateGate } from "./dispatcher";
 import { baseUrl } from "./env";
 import { ApiError } from "./errors";
 import { brandForSend, createEmails, parseSend, type SendOptions, type SendResult } from "./send";
-import { applyTemplate, htmlFor } from "./templates";
+import { applyTemplate } from "./templates";
 
 type Source = SendOptions["source"];
 
@@ -92,12 +92,12 @@ export async function sendBroadcastTest(
 }
 
 async function broadcastTest(x: Broadcast, to: string[]) {
-	const contact = await contactValuesAt(x.organization_id, to[0] ?? "");
+	const person = await personAt(x.organization_id, to[0] ?? "");
 	const values: Record<string, string | number> = {
 		FIRST_NAME: "",
 		LAST_NAME: "",
 		EMAIL: to[0] ?? "",
-		...contact,
+		...person?.values,
 		WEB_VERSION_URL: `${baseUrl()}/view/${x.id}`,
 		REFERRAL_URL: "#referral-link",
 		REFERRAL_PAGE_URL: "#referral-page",
@@ -109,9 +109,8 @@ async function broadcastTest(x: Broadcast, to: string[]) {
 	const escaped = Object.fromEntries(
 		Object.entries(values).map(([k, v]) => [k, typeof v === "string" ? escapeHtml(v) : v]),
 	);
-	const address = bareAddress(to[0] ?? "").toLowerCase();
-	const base = await htmlFor(x, address, values);
-	const html = base ? fill(base, escaped) : undefined;
+	const shown = await htmlFor(x, { values, contact: person?.contact, title: x.subject });
+	const html = shown ? fill(shown, escaped) : undefined;
 	return parseSend({
 		brand: x.organization_id,
 		from: x.from,
@@ -134,22 +133,18 @@ export async function sendTemplateTest(
 	},
 	source: Source,
 ) {
-	const withValues = async (to: string[], contact: Record<string, string | number>) =>
+	const make = async (to: string[]) =>
 		parseSend(
-			await applyTemplate(organizationId, {
-				to,
-				...(o.from?.trim() ? { from: o.from.trim() } : {}),
-				template: { id: o.template, variables: { ...contact, ...o.variables } },
-			}),
+			await applyTemplate(
+				organizationId,
+				{
+					to,
+					...(o.from?.trim() ? { from: o.from.trim() } : {}),
+					template: { id: o.template, variables: o.variables },
+				},
+				"",
+				{ as: to[0] },
+			),
 		);
-	const make = async (to: string[]) => {
-		const input = await withValues(to, {});
-		// The brand comes from the From, so the contact is looked up once it's known.
-		const contact = await contactValuesAt(
-			await brandForSend(organizationId, [input]),
-			to[0] ?? "",
-		);
-		return contact ? withValues(to, contact) : input;
-	};
 	return sendEach(organizationId, o.to, make, source);
 }

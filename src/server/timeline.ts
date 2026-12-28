@@ -3,6 +3,7 @@ import { type ContactEvent, eventView } from "./contact-events";
 import type { Contact } from "./contacts";
 import { batch, db, raw, schema } from "./db";
 import { validation } from "./errors";
+import { clickedByPerson, openedByPerson } from "./human";
 import { iso } from "./time";
 
 /**
@@ -29,6 +30,9 @@ export type TimelineItem =
 			template_id: string | null;
 			opened_at: string | null;
 			clicked_at: string | null;
+			/** When a person did (src/server/human.ts): null when only a machine opened it. */
+			human_opened_at: string | null;
+			human_clicked_at: string | null;
 	  }
 	| {
 			kind: "conversation";
@@ -93,6 +97,8 @@ export async function contactTimeline(
 				template_id: em.template_id,
 				opened_at: em.opened_at,
 				clicked_at: em.clicked_at,
+				human_opened_at: openedByPerson,
+				human_clicked_at: clickedByPerson,
 				created_at: em.created_at,
 			})
 			.from(em)
@@ -172,6 +178,8 @@ export async function contactTimeline(
 			template_id: x.template_id,
 			opened_at: x.opened_at,
 			clicked_at: x.clicked_at,
+			human_opened_at: x.human_opened_at,
+			human_clicked_at: x.human_clicked_at,
 		})),
 		...conversations.map((x) => ({
 			kind: "conversation" as const,
@@ -273,6 +281,8 @@ export async function personPanel(brand: string, address: string, conversationId
 				broadcast_id: schema.emails.broadcast_id,
 				opened_at: schema.emails.opened_at,
 				clicked_at: schema.emails.clicked_at,
+				human_opened_at: openedByPerson,
+				human_clicked_at: clickedByPerson,
 				created_at: schema.emails.created_at,
 			})
 			.from(schema.emails)
@@ -355,12 +365,28 @@ export async function personPanel(brand: string, address: string, conversationId
  * stay under their own address (they're what was really sent and received).
  */
 export async function mergeContacts(brand: string, keepRef: string, dropRef: string) {
-	const { getContact } = await import("./contacts");
+	const { ALL_BROADCASTS_GROUP, getContact, topicGroup } = await import("./contacts");
 	const keep = await getContact(brand, keepRef);
 	const drop = await getContact(brand, dropRef);
 	if (keep.id === drop.id) throw validation("Pick two different contacts");
 	const now = iso(Date.now());
 	const properties = { ...(drop.properties ?? {}), ...(keep.properties ?? {}) };
+	// Strictest consent wins: never lose an unsubscribe or topic opt-out when folding a duplicate.
+	const unsubscribed = keep.unsubscribed || drop.unsubscribed;
+	const unsubscribedAt = keep.unsubscribed
+		? keep.unsubscribed_at
+		: drop.unsubscribed
+			? (drop.unsubscribed_at ?? now)
+			: null;
+	const dropOptOuts = await db
+		.select({ topic_id: schema.contactTopics.topic_id })
+		.from(schema.contactTopics)
+		.where(
+			and(
+				eq(schema.contactTopics.contact_id, drop.id),
+				eq(schema.contactTopics.subscription, "opt_out"),
+			),
+		);
 	await batch([
 		raw(
 			`INSERT OR IGNORE INTO contact_segments (contact_id, segment_id, created_at)
@@ -369,8 +395,11 @@ export async function mergeContacts(brand: string, keepRef: string, dropRef: str
 			drop.id,
 		),
 		raw(
-			`INSERT OR IGNORE INTO contact_topics (contact_id, topic_id, subscription, updated_at)
-			SELECT ?1, topic_id, subscription, updated_at FROM contact_topics WHERE contact_id = ?2`,
+			`INSERT INTO contact_topics (contact_id, topic_id, subscription, updated_at)
+			SELECT ?1, topic_id, subscription, updated_at FROM contact_topics WHERE contact_id = ?2
+			ON CONFLICT (topic_id, contact_id) DO UPDATE SET
+				subscription = CASE WHEN excluded.subscription = 'opt_out' THEN 'opt_out' ELSE contact_topics.subscription END,
+				updated_at = CASE WHEN excluded.subscription = 'opt_out' THEN excluded.updated_at ELSE contact_topics.updated_at END`,
 			keep.id,
 			drop.id,
 		),
@@ -394,11 +423,37 @@ export async function mergeContacts(brand: string, keepRef: string, dropRef: str
 			drop.id,
 			brand,
 		),
+		...(unsubscribed && !keep.unsubscribed
+			? [
+					db
+						.insert(schema.unsubscribes)
+						.values({
+							organization_id: brand,
+							group: ALL_BROADCASTS_GROUP,
+							address: keep.email,
+							created_at: now,
+						})
+						.onConflictDoNothing(),
+				]
+			: []),
+		...dropOptOuts.map((t) =>
+			db
+				.insert(schema.unsubscribes)
+				.values({
+					organization_id: brand,
+					group: topicGroup(t.topic_id),
+					address: keep.email,
+					created_at: now,
+				})
+				.onConflictDoNothing(),
+		),
 		db
 			.update(schema.contacts)
 			.set({
 				first_name: keep.first_name ?? drop.first_name,
 				last_name: keep.last_name ?? drop.last_name,
+				unsubscribed,
+				unsubscribed_at: unsubscribedAt,
 				properties,
 				timezone: keep.timezone ?? drop.timezone,
 				referred_by:
@@ -421,18 +476,22 @@ export async function newslettersOf(brand: string, contactId: string) {
 		.where(eq(nl.organization_id, brand));
 	if (!list.length) return [];
 	const segs = [...new Set(list.map((n) => n.segment_id).filter(Boolean))] as string[];
-	const [inSegs, topics] = await Promise.all([
-		segs.length
-			? db
-					.select({ id: schema.contactSegments.segment_id })
-					.from(schema.contactSegments)
-					.where(
-						and(
-							eq(schema.contactSegments.contact_id, contactId),
-							inArray(schema.contactSegments.segment_id, segs),
-						),
-					)
-			: [],
+	const inSegs: { id: string }[] = [];
+	const [, topics] = await Promise.all([
+		(async () => {
+			for (let i = 0; i < segs.length; i += 90)
+				inSegs.push(
+					...(await db
+						.select({ id: schema.contactSegments.segment_id })
+						.from(schema.contactSegments)
+						.where(
+							and(
+								eq(schema.contactSegments.contact_id, contactId),
+								inArray(schema.contactSegments.segment_id, segs.slice(i, i + 90)),
+							),
+						)),
+				);
+		})(),
 		import("./contacts").then((m) => m.topicsOfContact(brand, contactId)),
 	]);
 	const member = new Set(inSegs.map((s) => s.id));

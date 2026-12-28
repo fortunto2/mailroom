@@ -1,7 +1,8 @@
-import { and, desc, eq, inArray, like, lt, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, lt, ne, or, sql } from "drizzle-orm";
 import PostalMime, { type Address, type Email } from "postal-mime";
-import { maskedSearch } from "../lib/permissions";
+import { maskedStart } from "../lib/permissions";
 import { archiveBucket, archiveReceived, archivingBrands } from "./archive";
+import { ambiguousFrom, isAutomaticMail } from "./auto-mail";
 import {
 	activateRuleSet,
 	activeRuleSet,
@@ -38,6 +39,7 @@ import {
 } from "./env";
 import { ApiError, notFound, validation } from "./errors";
 import { answers, forward, rulesFor } from "./inbound-rules";
+import { hasAutoAi } from "./inbox-live";
 import {
 	assess,
 	HOLD_SCORE,
@@ -46,6 +48,7 @@ import {
 	inboxOf as workflowInbox,
 } from "./inbox-workflow";
 import { brandInboxes, inboxOf, purgeInboxActivity } from "./inboxes";
+import { forgetMessages, indexMessage } from "./message-index";
 
 /** A brand's own domain names (a sender's that looks like one of them is suspicious). */
 async function ownDomains(brandId: string) {
@@ -68,7 +71,7 @@ import {
 	toAccount,
 } from "./org-aws";
 import { accountId, inboundMx } from "./provision";
-import { inScope, type Scope } from "./queries";
+import { contains, inScope, type Scope, startsWith } from "./queries";
 import { getSetting, setSetting } from "./settings";
 import { iso } from "./time";
 import { emitEvent } from "./webhooks";
@@ -459,6 +462,12 @@ export async function setDomainReceiving(
 			"moving_ses_account",
 			"This organization is moving to another SES account: change receiving once the move is done",
 		);
+	if (on && !d.in_ses)
+		throw new ApiError(
+			409,
+			"aws_not_set_up",
+			"Receiving goes through Amazon SES, and this domain isn't there: set up AWS first",
+		);
 	if (on) {
 		const own = !!(await ownAccount(organizationId));
 		const w = await placeFor(organizationId, { create: true });
@@ -622,20 +631,27 @@ export async function ownersOf(recipients: string[]): Promise<Owner[]> {
 	const addresses = [...new Set(recipients.map(lower).filter((r) => r.includes("@")))];
 	const names = [...new Set(addresses.map(domainOfAddress))];
 	const own = inboundDomain();
+	const { chunk } = await import("./db");
 	const domains = names.length
-		? await db
-				.select({
-					id: schema.domains.id,
-					host: schema.domains.receiving_host,
-					organization_id: schema.domains.organization_id,
-				})
-				.from(schema.domains)
-				.where(
-					and(
-						inArray(schema.domains.receiving_host, names),
-						eq(schema.domains.receiving, true),
+		? (
+				await Promise.all(
+					chunk(names, 90).map((part) =>
+						db
+							.select({
+								id: schema.domains.id,
+								host: schema.domains.receiving_host,
+								organization_id: schema.domains.organization_id,
+							})
+							.from(schema.domains)
+							.where(
+								and(
+									inArray(schema.domains.receiving_host, part),
+									eq(schema.domains.receiving, true),
+								),
+							),
 					),
 				)
+			).flat()
 		: [];
 	const slugs = own
 		? [
@@ -647,10 +663,16 @@ export async function ownersOf(recipients: string[]): Promise<Owner[]> {
 			].filter(Boolean)
 		: [];
 	const brands = slugs.length
-		? await db
-				.select({ id: schema.organization.id, slug: schema.organization.slug })
-				.from(schema.organization)
-				.where(inArray(schema.organization.slug, slugs))
+		? (
+				await Promise.all(
+					chunk(slugs, 90).map((part) =>
+						db
+							.select({ id: schema.organization.id, slug: schema.organization.slug })
+							.from(schema.organization)
+							.where(inArray(schema.organization.slug, part)),
+					),
+				)
+			).flat()
 		: [];
 	for (const to of addresses) {
 		const name = domainOfAddress(to);
@@ -670,7 +692,9 @@ const formatAddress = (a: Address | undefined): string[] => {
 	if (!a) return [];
 	if (a.group) return a.group.flatMap(formatAddress);
 	if (!a.address) return [];
-	return [a.name ? `${a.name.replace(/"/g, "'")} <${a.address}>` : a.address];
+	// Without its own angle brackets: "Ana <ana@bank.com>" as a name must not read as the address.
+	const name = a.name?.replace(/"/g, "'").replace(/[<>]/g, "").trim();
+	return [name ? `${name} <${a.address}>` : a.address];
 };
 const formatAddresses = (list: Address[] | undefined) => (list ?? []).flatMap(formatAddress);
 
@@ -769,6 +793,10 @@ export async function receiveMessage(m: Arrival, now = Date.now()): Promise<Rece
 	} catch (error) {
 		console.error("inbound: message not parsed", error);
 	}
+	// DMARC passed for one sender, but the message names several: which one isn't known.
+	if (m.verdicts.dmarc === "PASS" && ambiguousFrom(parsed))
+		m = { ...m, verdicts: { ...m.verdicts, dmarc: "GRAY" } };
+	const automatic = isAutomaticMail(parsed, m.source);
 	const h = m.headers ?? {};
 	const at = m.at;
 	const attachments = attachmentsOf(parsed);
@@ -796,6 +824,7 @@ export async function receiveMessage(m: Arrival, now = Date.now()): Promise<Rece
 				dmarc: m.verdicts.dmarc,
 				spf: m.verdicts.spf,
 				parsed,
+				automatic,
 				now,
 			}).catch((error) => {
 				console.error("inbound: chat reply not taken", error);
@@ -895,6 +924,7 @@ export async function receiveMessage(m: Arrival, now = Date.now()): Promise<Rece
 			return null;
 		});
 		row.conversation_id = thread?.conversationId ?? null;
+		if (thread) await indexMessage("email", id, parsed ?? undefined);
 		const actions: string[] = [];
 		for (const x of first ? rules : [])
 			if (x.rule.action === "forward")
@@ -956,6 +986,12 @@ export async function receiveMessage(m: Arrival, now = Date.now()): Promise<Rece
 			};
 			if (thread.created) await inboxEvent(about, "inbox.conversation.created", summary, now);
 			await inboxEvent(about, "inbox.message.received", summary, now);
+			// Last, once the rules had their say (hold, assign, resolve), and in the background.
+			// Never for mail a machine sent, or that looks suspicious even where that isn't held.
+			if (!automatic && (flags?.score ?? 0) < HOLD_SCORE && (await hasAutoAi(o.brandId))) {
+				const { autoRespondLater } = await import("./ai-auto");
+				autoRespondLater(o.brandId, thread.conversationId, id, now);
+			}
 		}
 	}
 	return applied ? "applied" : "duplicate";
@@ -1056,16 +1092,12 @@ export async function listReceived(scope: Scope, f: ReceivedFilter = {}, max = 1
 	const conds = [inScope(re.organization_id, scope)];
 	const search = f.search?.trim().toLowerCase();
 	if (search) {
-		const pattern = `%${search.replace(/[%_\\]/g, "\\$&")}%`;
 		conds.push(
 			or(
 				eq(re.id, search),
-				sql`lower(${re.from}) LIKE ${pattern} ESCAPE '\\'`,
-				sql`lower(${re.to}) LIKE ${pattern} ESCAPE '\\'`,
-				like(
-					re.subject,
-					`${(f.masked ? maskedSearch(search) : search).replace(/[%_\\]/g, "\\$&")}%`,
-				),
+				contains(re.from, search),
+				contains(re.to, search),
+				startsWith(re.subject, f.masked ? maskedStart(search) : search),
 			) as never,
 		);
 	}
@@ -1074,7 +1106,12 @@ export async function listReceived(scope: Scope, f: ReceivedFilter = {}, max = 1
 		const d = await db
 			.select({ id: schema.domains.id })
 			.from(schema.domains)
-			.where(eq(schema.domains.name, f.domain.toLowerCase()))
+			.where(
+				and(
+					inScope(schema.domains.organization_id, scope),
+					eq(schema.domains.name, f.domain.toLowerCase()),
+				),
+			)
 			.get();
 		conds.push(eq(re.domain_id, d?.id ?? "-"));
 	}
@@ -1109,11 +1146,18 @@ export async function getReceived(scope: Scope, id: string) {
 		.get();
 }
 
+/** The whole message as it came (null: it's past its retention, or R2 lost it). */
+export async function rawMessage(key: string) {
+	const object = await r2()?.get(key);
+	return object ? object.arrayBuffer() : null;
+}
+
+export const parseMessage = (bytes: ArrayBuffer) => PostalMime.parse(bytes);
+
 /** The whole message, parsed (null: it's past its retention, or R2 lost it). */
 export async function parsedMessage(row: Pick<ReceivedRow, "object_key">) {
-	const object = await r2()?.get(row.object_key);
-	if (!object) return null;
-	return PostalMime.parse(await object.arrayBuffer());
+	const bytes = await rawMessage(row.object_key);
+	return bytes ? parseMessage(bytes) : null;
 }
 
 /** The API's view of a received email (with its content when `content`). */
@@ -1269,6 +1313,8 @@ export async function purgeReceived(now = Date.now(), rounds = 10) {
 }
 
 async function purgeRows(where: ReturnType<typeof and>, rounds: number) {
+	const { chunk } = await import("./db");
+	const { retrying } = await import("./db/retry");
 	for (let i = 0; i < rounds; i++) {
 		const rows = await db
 			.select()
@@ -1285,14 +1331,11 @@ async function purgeRows(where: ReturnType<typeof and>, rounds: number) {
 			if (keep.length) await archiveReceived(bucket, keep, r2());
 		}
 		await r2()?.delete(rows.map((r) => r.object_key));
-		await batch([
-			db.delete(re).where(
-				inArray(
-					re.id,
-					rows.map((r) => r.id),
-				),
-			),
-		]);
+		const ids = rows.map((r) => r.id);
+		await retrying(() =>
+			batch(chunk(ids, 90).map((part) => db.delete(re).where(inArray(re.id, part)))),
+		);
+		await forgetMessages("messages", ids);
 		if (rows.length < (bucket ? 100 : 500)) return;
 	}
 }

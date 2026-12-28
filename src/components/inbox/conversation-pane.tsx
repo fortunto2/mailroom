@@ -31,17 +31,29 @@ import {
 	Workflow,
 	X,
 } from "lucide-react";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { AnswerMenu } from "@/components/answer-menu";
 import { ApiDrawer } from "@/components/api-drawer";
 import { ChatThread, type Live } from "@/components/chat-thread";
 import { Confirm } from "@/components/confirm";
+import { AgentAnswers } from "@/components/inbox/agent-answers";
 import { CompanyAndIssuesCards } from "@/components/inbox/company-and-issues-cards";
 import { EmailHtmlFrame } from "@/components/inbox/email-html-frame";
+import {
+	type Find,
+	FindProvider,
+	FOUND_RING,
+	Found,
+	useFind,
+	useIsFound,
+	useJump,
+} from "@/components/inbox/found";
 import { MergeConversationDialog } from "@/components/inbox/inbox-dialogs";
+import type { Row, RowsChange, Triage } from "@/components/inbox/rows";
 import { announceSend, UnifiedComposer } from "@/components/inbox/unified-composer";
 import type { TeamViewer } from "@/components/inbox/use-inbox-live";
+import type { RunTriage, TriageOptions } from "@/components/inbox/use-triage";
 import {
 	AssigneeMenu,
 	Avatar,
@@ -92,8 +104,10 @@ import {
 } from "@/functions/inboxes";
 import { errorMessage } from "@/lib/errors";
 import { formatAgo, formatDateTime, formatSeconds } from "@/lib/format";
+import { matches } from "@/lib/inbox-query";
 import { useMe } from "@/lib/me";
 import { allows } from "@/lib/permissions";
+import { readOrder } from "@/lib/received-order";
 import { Ph } from "@/lib/sketch";
 import { cn } from "@/lib/utils";
 
@@ -104,9 +118,30 @@ type Draft = Extract<Item, { type: "reply" | "draft" }>;
 type Note = Extract<Item, { type: "note" }>;
 
 const ACTIVITY_KEY = "mailroom:inbox-activity";
+/** The details panel, open or closed: beside the conversation, and over it on a narrow pane. */
 const PANEL_KEY = "mailroom:inbox-panel";
+const PANEL_OVER_KEY = "mailroom:inbox-panel-over";
 
-type Patch = Omit<Parameters<typeof updateConversationFn>[0]["data"], "id">;
+const remember = (key: string, open: boolean) => {
+	try {
+		localStorage.setItem(key, open ? "shown" : "hidden");
+	} catch {}
+};
+
+export const RESOLVE: TriageOptions = { done: "Resolved", undo: true, failed: "Not resolved" };
+export const REOPEN: TriageOptions = { done: "Reopened", failed: "Not reopened" };
+
+/** The conversation with a triage action on it (and as the server saved it, once it has). */
+export function withChange(
+	data: ConversationData,
+	change: RowsChange,
+	saved?: Row | null,
+): ConversationData {
+	const c = data.conversation;
+	const set = change.set[c.id];
+	if (!set) return data;
+	return { ...data, conversation: { ...c, ...set, ...(saved?.id === c.id ? saved : {}) } };
+}
 
 const nameOf = (from: string) => /^(.+?)\s*<[^>]+>$/.exec(from)?.[1]?.replace(/^"|"$/g, "") ?? from;
 
@@ -124,26 +159,42 @@ const reasonsOf = (items: Item[]) => [
  * amber internal notes + live chat), pinned sticky bottom composer, and collapsible right
  * context sidebar with contact details & previous conversations.
  */
-export function ConversationPane({
-	data,
-	viewers = [],
-	embedded = false,
-	onReload,
-	onSelectConversation,
-	onBack,
-	onAfterResolve,
-	onTypingChange,
-}: {
+export function ConversationPane({ find, ...props }: PaneProps & { find?: Find | null }) {
+	return (
+		<FindProvider find={find}>
+			<Pane {...props} />
+		</FindProvider>
+	);
+}
+
+type PaneProps = {
 	data: ConversationData;
 	viewers?: TeamViewer[];
 	/** Inside the 3-pane desktop Inbox split view. */
 	embedded?: boolean;
-	onReload: () => Promise<void> | void;
+	/** Something here changed: load it again. `list`: other conversations changed too (a merge). */
+	onReload: (o?: { list?: boolean }) => Promise<void> | void;
+	/** Resolve, snooze, assign, priority, tags, unread: shown at once (useTriage). */
+	onTriage: RunTriage;
+	/** One of its messages was marked unread: leave it that way. */
+	onMessageUnread: () => void;
 	onSelectConversation?: (id: string) => void;
-	onBack?: () => void;
-	onAfterResolve?: () => void;
 	onTypingChange?: (typing: boolean) => void;
-}) {
+};
+
+/** Pages of older messages opened to get to the one a search found. */
+const FIND_PAGES = 10;
+
+function Pane({
+	data,
+	viewers = [],
+	embedded = false,
+	onReload,
+	onTriage,
+	onMessageUnread,
+	onSelectConversation,
+	onTypingChange,
+}: PaneProps) {
 	const router = useRouter();
 	const me = useMe();
 	const canReply = allows(me.active?.access, "inbox:reply");
@@ -151,9 +202,22 @@ export function ConversationPane({
 	const isChat = c.channel === "chat" || c.channel === "whatsapp" || c.channel === "telegram";
 
 	const [busy, setBusy] = useState<string | null>(null);
-	const [showPanel, setShowPanel] = useState(true);
+	// Which of the two shows is the pane's width (container queries below), so it holds with the
+	// sidebar open or collapsed; each remembers its own choice.
+	const [panelBeside, setPanelBeside] = useState(true);
+	const [panelOver, setPanelOver] = useState(false);
+	/** A shortcut opened a menu of the panel: the panel shows while the menu does. */
+	const [panelForMenu, setPanelForMenu] = useState(false);
+	const [panelUsed, setPanelUsed] = useState(false);
+	const hideForMenu = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 	const [mobilePanelOpen, setMobilePanelOpen] = useState(false);
-	const [menu, setMenu] = useState<"assignee" | "priority" | "tags" | "snooze" | null>(null);
+	const [menu, setMenuOpen] = useState<"assignee" | "priority" | "tags" | "snooze" | null>(null);
+	const setMenu = (m: typeof menu) => {
+		setMenuOpen(m);
+		clearTimeout(hideForMenu.current);
+		// After the menu's exit: it's anchored to the panel.
+		if (!m) hideForMenu.current = setTimeout(() => setPanelForMenu(false), 200);
+	};
 	const [keysOpen, setKeysOpen] = useState(false);
 	const [mergeOpen, setMergeOpen] = useState(false);
 	const [deletingNow, setDeletingNow] = useState(false);
@@ -169,20 +233,23 @@ export function ConversationPane({
 	} | null>(null);
 	const [summarizing, setSummarizing] = useState(false);
 
-	useEffect(() => {
+	// Before the first paint, so a closed panel doesn't flash.
+	useLayoutEffect(() => {
 		try {
 			setShowActivity(localStorage.getItem(ACTIVITY_KEY) === "shown");
-			if (localStorage.getItem(PANEL_KEY) === "hidden") setShowPanel(false);
+			if (localStorage.getItem(PANEL_KEY) === "hidden") setPanelBeside(false);
+			if (localStorage.getItem(PANEL_OVER_KEY) === "shown") setPanelOver(true);
 		} catch {}
+		return () => clearTimeout(hideForMenu.current);
 	}, []);
 
-	const togglePanel = () => {
-		setShowPanel((v) => {
-			try {
-				localStorage.setItem(PANEL_KEY, v ? "hidden" : "shown");
-			} catch {}
-			return !v;
-		});
+	const togglePanelBeside = () => {
+		remember(PANEL_KEY, !panelBeside);
+		setPanelBeside(!panelBeside);
+	};
+	const togglePanelOver = (open = !panelOver) => {
+		remember(PANEL_OVER_KEY, open);
+		setPanelOver(open);
 	};
 
 	const toggleActivity = () => {
@@ -232,17 +299,19 @@ export function ConversationPane({
 		subject: c.subject,
 	};
 
-	const update = async (patch: Patch, key: string, done?: string) => {
-		setBusy(key);
+	const update = (patch: Triage, o: TriageOptions) => void onTriage([c], patch, o);
+	const resolve = () => update({ status: "resolved" }, RESOLVE);
+	const reopen = () => update({ status: "open" }, REOPEN);
+	const markUnread = () =>
+		update({ read: false }, { done: "Marked unread", failed: "Not marked unread" });
+
+	const release = async () => {
+		setBusy("release");
 		try {
-			await updateConversationFn({ data: { id: c.id, ...patch } });
-			if (patch.read === false) {
-				toast.success("Marked unread");
-				await onReload();
-				onBack?.();
-				return;
-			}
-			if (done) toast.success(done);
+			await updateConversationFn({
+				data: { id: c.id, release_held: true, held_seen: c.held_at ?? undefined },
+			});
+			toast.success("Agents can see it now");
 			await onReload();
 		} catch (error) {
 			toast.error(await errorMessage(error));
@@ -251,28 +320,48 @@ export function ConversationPane({
 		}
 	};
 
-	const resolve = async () => {
-		await update({ status: "resolved" }, "status", "Resolved");
-		onAfterResolve?.();
-	};
-
 	const loadOlder = async () => {
 		if (!older.before) return;
 		setOlder((o) => ({ ...o, busy: true }));
 		try {
 			const r = await olderTimelineFn({ data: { id: c.id, before: older.before } });
-			setOlder((o) => ({
-				...o,
-				items: [...r.timeline, ...o.items],
-				more: r.has_more,
-				before: r.before,
-				busy: false,
-			}));
+			// Another conversation is open by now, or that page is already in.
+			setOlder((o) =>
+				o.forId !== c.id || o.before !== older.before
+					? o
+					: {
+							...o,
+							items: [...r.timeline, ...o.items],
+							more: r.has_more,
+							before: r.before,
+							busy: false,
+						},
+			);
 		} catch (error) {
 			toast.error(await errorMessage(error));
-			setOlder((o) => ({ ...o, busy: false }));
+			setOlder((o) => (o.forId === c.id ? { ...o, busy: false } : o));
 		}
 	};
+
+	// Opened from a search: to the message it found, on however old a page it is.
+	const find = useFind();
+	const wanted = find.message;
+	const thread = useRef<HTMLDivElement>(null);
+	useJump(thread, c.id);
+	const looked = useRef<{ key: string; pages: Set<string> }>({ key: "", pages: new Set() });
+	const missing = !!wanted && !isChat && !timeline.some((t) => t.id === wanted);
+	const lookOlder = useRef(loadOlder);
+	lookOlder.current = loadOlder;
+	useEffect(() => {
+		if (!missing || !older.more || !older.before || older.busy) return;
+		const key = `${c.id}:${wanted}`;
+		if (looked.current.key !== key) looked.current = { key, pages: new Set() };
+		const { pages } = looked.current;
+		// Each page once, whether or not it came.
+		if (pages.size >= FIND_PAGES || pages.has(older.before)) return;
+		pages.add(older.before);
+		void lookOlder.current();
+	}, [missing, older.more, older.before, older.busy, c.id, wanted]);
 
 	const runSummarize = async () => {
 		setSummarizing(true);
@@ -290,7 +379,8 @@ export function ConversationPane({
 	const onKey = useRef<(e: KeyboardEvent) => void>(() => {});
 	const lastG = useRef(0);
 	onKey.current = (e) => {
-		if (e.metaKey || e.ctrlKey || e.altKey) return;
+		// The list took it (Resolve for the selected ones).
+		if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
 		if (e.key === "g") {
 			lastG.current = Date.now();
 			return;
@@ -306,26 +396,24 @@ export function ConversationPane({
 			return;
 		const openMenu = (m: NonNullable<typeof menu>) => {
 			if (!canReply) return;
-			setShowPanel(true);
+			setPanelUsed(true);
+			setPanelForMenu(true);
 			setMenu(m);
 		};
 		const act: Record<string, () => void> = {
 			r: () => canReply && setAsk((a) => ({ mode: "reply", n: a.n + 1 })),
 			n: () => canReply && setAsk((a) => ({ mode: "note", n: a.n + 1 })),
-			e: () =>
-				canReply &&
-				(c.status === "open"
-					? void resolve()
-					: void update({ status: "open" }, "status", "Reopened")),
-			u: () => void update({ read: false }, "unread"),
+			e: () => canReply && (c.status === "open" ? resolve() : reopen()),
+			u: markUnread,
 			a: () => openMenu("assignee"),
 			p: () => openMenu("priority"),
 			t: () => openMenu("tags"),
 			s: () => c.status === "open" && openMenu("snooze"),
 			"?": () => setKeysOpen(true),
+			...(panelOver ? { Escape: () => togglePanelOver(false) } : {}),
 		};
 		const run = act[e.key];
-		if (!run || busy) return;
+		if (!run) return;
 		e.preventDefault();
 		run();
 	};
@@ -355,16 +443,19 @@ export function ConversationPane({
 						holder={c.assignee}
 						people={people}
 						me={data.me}
-						disabled={!canReply || busy !== null}
+						disabled={!canReply}
 						onChange={(reader) =>
-							void update(
+							update(
 								{ assignee: reader },
-								"assignee",
-								reader
-									? reader === data.me
-										? "Assigned to you"
-										: `Assigned to ${nameOfReader(reader) ?? "them"}`
-									: "Unassigned",
+								{
+									done: reader
+										? reader === data.me
+											? "Assigned to you"
+											: `Assigned to ${nameOfReader(reader) ?? "them"}`
+										: "Unassigned",
+									undo: true,
+									failed: reader ? "Not assigned" : "Not unassigned",
+								},
 							)
 						}
 					/>
@@ -375,8 +466,10 @@ export function ConversationPane({
 						open={menu === "priority"}
 						onOpenChange={(o) => setMenu(o ? "priority" : null)}
 						priority={c.priority}
-						disabled={!canReply || busy !== null}
-						onChange={(priority) => void update({ priority }, "priority")}
+						disabled={!canReply}
+						onChange={(priority) =>
+							update({ priority }, { failed: "Priority not changed" })
+						}
 					/>
 				</Detail>
 				<Detail label="Tags">
@@ -386,8 +479,8 @@ export function ConversationPane({
 						onOpenChange={(o) => setMenu(o ? "tags" : null)}
 						tags={c.tags}
 						catalog={workflow.tags}
-						disabled={!canReply || busy !== null}
-						onChange={(tags) => void update({ tags }, "tags")}
+						disabled={!canReply}
+						onChange={(tags) => update({ tags }, { failed: "Tags not changed" })}
 					/>
 				</Detail>
 				{c.status === "open" && (
@@ -397,12 +490,17 @@ export function ConversationPane({
 							open={menu === "snooze"}
 							onOpenChange={(o) => setMenu(o ? "snooze" : null)}
 							until={c.snoozed_until}
-							disabled={!canReply || busy !== null}
+							disabled={!canReply}
 							onChange={(until) =>
-								void update(
+								update(
 									{ snooze_until: until },
-									"snooze",
-									until ? `Snoozed until ${formatDateTime(until)}` : "Unsnoozed",
+									{
+										done: until
+											? `Snoozed until ${formatDateTime(until)}`
+											: "Unsnoozed",
+										undo: true,
+										failed: until ? "Not snoozed" : "Not unsnoozed",
+									},
 								)
 							}
 						/>
@@ -417,6 +515,11 @@ export function ConversationPane({
 					</Detail>
 				)}
 			</dl>
+
+			<AgentAnswers
+				runs={data.ai.runs}
+				canMark={canReply}
+			/>
 
 			{/* Contact + PersonPanel + Previous conversations */}
 			<div className="flex flex-col gap-4 border-t border-border pt-4">
@@ -600,7 +703,7 @@ export function ConversationPane({
 	return (
 		<div
 			className={cn(
-				"flex min-h-0 flex-1 flex-col bg-background",
+				"@container/pane flex min-h-0 flex-1 flex-col bg-background",
 				!embedded && "h-dvh lg:h-[calc(100svh-1rem)]",
 			)}
 		>
@@ -618,7 +721,12 @@ export function ConversationPane({
 						aria-label="Back to Inbox"
 						asChild
 					>
-						<Link to="/received">
+						<Link
+							to="/received"
+							search={
+								find.terms.length || find.message ? readOrder()?.search : undefined
+							}
+						>
 							<ArrowLeft className="size-4" />
 						</Link>
 					</Button>
@@ -717,10 +825,9 @@ export function ConversationPane({
 								size="icon-sm"
 								className="hidden sm:inline-flex"
 								aria-label="Mark unread"
-								disabled={busy !== null}
-								onClick={() => void update({ read: false }, "unread")}
+								onClick={markUnread}
 							>
-								{busy === "unread" ? <Spinner /> : <Mail className="size-4" />}
+								<Mail className="size-4" />
 							</Button>
 						</TooltipTrigger>
 						<TooltipContent>
@@ -731,36 +838,50 @@ export function ConversationPane({
 					{c.status === "open" ? (
 						<Button
 							size="sm"
-							disabled={busy !== null}
 							aria-label="Resolve conversation"
 							title="Resolve (E)"
-							onClick={() => void resolve()}
+							onClick={resolve}
 						>
-							{busy === "status" ? <Spinner /> : <CircleCheck className="size-3.5" />}
+							<CircleCheck className="size-3.5" />
 							<span className="hidden sm:inline">Resolve</span>
 						</Button>
 					) : (
 						<Button
 							size="sm"
 							variant="outline"
-							disabled={busy !== null}
 							aria-label="Reopen conversation"
-							onClick={() => void update({ status: "open" }, "status", "Reopened")}
+							onClick={reopen}
 						>
-							{busy === "status" ? <Spinner /> : <RotateCcw className="size-3.5" />}
+							<RotateCcw className="size-3.5" />
 							<span className="hidden sm:inline">Reopen</span>
 						</Button>
 					)}
 
+					{/* One button per place the details can be: beside, over, or a sheet on phones */}
 					<Tooltip>
 						<TooltipTrigger asChild>
 							<Button
-								variant={showPanel ? "secondary" : "ghost"}
+								variant={panelBeside ? "secondary" : "ghost"}
 								size="icon-sm"
-								className="hidden md:inline-flex"
+								className="hidden @min-[53rem]/pane:inline-flex"
 								aria-label="Toggle details sidebar"
-								aria-pressed={showPanel}
-								onClick={togglePanel}
+								aria-pressed={panelBeside}
+								onClick={togglePanelBeside}
+							>
+								<PanelRight className="size-4" />
+							</Button>
+						</TooltipTrigger>
+						<TooltipContent>Contact &amp; details</TooltipContent>
+					</Tooltip>
+					<Tooltip>
+						<TooltipTrigger asChild>
+							<Button
+								variant={panelOver ? "secondary" : "ghost"}
+								size="icon-sm"
+								className="hidden md:inline-flex @min-[53rem]/pane:hidden"
+								aria-label="Toggle details"
+								aria-pressed={panelOver}
+								onClick={() => togglePanelOver()}
 							>
 								<PanelRight className="size-4" />
 							</Button>
@@ -781,8 +902,7 @@ export function ConversationPane({
 					<MoreMenu>
 						<DropdownMenuItem
 							className="sm:hidden"
-							disabled={busy !== null}
-							onSelect={() => void update({ read: false }, "unread")}
+							onSelect={markUnread}
 						>
 							<Mail />
 							Mark unread
@@ -859,8 +979,8 @@ export function ConversationPane({
 				</div>
 			</header>
 
-			{/* Body: Center Thread + Collapsible Right Context Rail */}
-			<div className="flex min-h-0 flex-1 overflow-hidden">
+			{/* Body: the thread, and its details beside it or over it */}
+			<div className="relative flex min-h-0 flex-1 overflow-hidden">
 				<div className="flex min-h-0 min-w-0 flex-1 flex-col">
 					{/* AI Summary Card */}
 					{activeSummary && (
@@ -927,16 +1047,7 @@ export function ConversationPane({
 										size="sm"
 										variant="outline"
 										disabled={busy !== null}
-										onClick={() =>
-											void update(
-												{
-													release_held: true,
-													held_seen: c.held_at ?? undefined,
-												},
-												"release",
-												"Agents can see it now",
-											)
-										}
+										onClick={() => void release()}
 									>
 										{busy === "release" ? <Spinner /> : <ShieldCheck />}
 										Release to agents
@@ -955,6 +1066,7 @@ export function ConversationPane({
 							embedded
 							notes={notes}
 							onLive={setLive}
+							onReload={onReload}
 							onDeleteNote={async (noteId) => {
 								try {
 									await deleteNoteFn({
@@ -973,6 +1085,7 @@ export function ConversationPane({
 									ctx={ctx}
 									ask={ask}
 									onReload={onReload}
+									onTriage={update}
 									onTypingChange={onTypingChange}
 									onChatSendText={sendText}
 									onChatSendFile={sendFile}
@@ -983,7 +1096,10 @@ export function ConversationPane({
 					) : (
 						<>
 							{/* Scrollable Email + Interleaved Notes Timeline */}
-							<div className="min-h-0 flex-1 overflow-y-auto px-3 py-3 sm:px-4 sm:py-4">
+							<div
+								ref={thread}
+								className="min-h-0 flex-1 overflow-y-auto px-3 py-3 sm:px-4 sm:py-4"
+							>
 								<div className="mx-auto flex max-w-3xl flex-col gap-3">
 									{older.more && (
 										<div className="flex justify-center">
@@ -1000,7 +1116,10 @@ export function ConversationPane({
 									)}
 
 									{shownEmail.map((item) => (
-										<div key={`${item.type}-${item.id}`}>
+										<div
+											key={`${item.type}-${item.id}`}
+											data-message={item.id}
+										>
 											{item.id === firstUnread && (
 												<div className="mb-3 flex items-center gap-3 text-xs font-medium text-brand">
 													<span className="h-px flex-1 bg-brand/40" />
@@ -1013,6 +1132,7 @@ export function ConversationPane({
 												item={item}
 												canReply={canReply}
 												onReload={onReload}
+												onUnread={onMessageUnread}
 											/>
 										</div>
 									))}
@@ -1054,6 +1174,7 @@ export function ConversationPane({
 													draft={item}
 													lastInbound={lastInbound}
 													onReload={onReload}
+													onTriage={update}
 													onDone={() => setEditingDraft(null)}
 												/>
 											</Card>
@@ -1081,6 +1202,7 @@ export function ConversationPane({
 									lastInbound={lastInbound}
 									ask={ask}
 									onReload={onReload}
+									onTriage={update}
 									onTypingChange={onTypingChange}
 								/>
 							)}
@@ -1088,11 +1210,19 @@ export function ConversationPane({
 					)}
 				</div>
 
-				{/* Collapsible Right Context Rail (Triage + Person + Previous Conversations + Metadata) */}
-				{showPanel && (
+				{/* Details: beside the thread once the thread keeps 560px (35rem) next to them,
+				    a slide-over on top of it below that. */}
+				{(panelBeside || panelOver || panelUsed) && (
 					<aside
 						aria-label="Conversation details"
-						className="hidden w-72 shrink-0 flex-col gap-5 overflow-y-auto border-l border-border bg-muted/10 p-4 md:flex xl:w-80"
+						className={cn(
+							"absolute inset-y-0 right-0 z-20 hidden w-72 shrink-0 flex-col gap-5 overflow-y-auto border-l border-border bg-popover p-4 shadow-popover",
+							"@min-[53rem]/pane:static @min-[53rem]/pane:bg-muted/10 @min-[53rem]/pane:shadow-none @min-[60rem]/pane:w-80",
+							(panelOver || panelForMenu) && "md:flex",
+							panelBeside || panelForMenu
+								? "@min-[53rem]/pane:flex"
+								: "@min-[53rem]/pane:hidden",
+						)}
 					>
 						{detailsContent}
 					</aside>
@@ -1124,7 +1254,7 @@ export function ConversationPane({
 				keepId={c.id}
 				keepSubject={c.subject}
 				candidates={data.contact?.others ?? []}
-				onMerged={onReload}
+				onMerged={() => onReload({ list: true })}
 			/>
 
 			{isChat && canReply && (
@@ -1159,15 +1289,19 @@ export function ConversationPane({
 						<dl className="grid grid-cols-[auto_1fr] items-center gap-x-4 gap-y-2 text-sm">
 							{[
 								["J / K", "Next / previous conversation"],
+								["/", "Search messages"],
 								["R", "Focus reply composer"],
 								["N", "Switch to internal note"],
-								["E", "Resolve / reopen"],
+								["X", "Select it, or take it out of the selection"],
+								["Shift J / K", "Select down / up the list"],
+								["E", "Resolve / reopen, or resolve the selected"],
+								["Esc", "Clear the selection, or close the details"],
 								["U", "Mark unread"],
 								["A", "Assign owner"],
 								["P", "Set priority"],
 								["T", "Edit tags"],
 								["S", "Snooze"],
-								["/ or #", "Insert saved reply or Help article"],
+								["/ or # in a reply", "Insert saved reply or Help article"],
 							].map(([k, desc]) => (
 								<div
 									key={k}
@@ -1202,17 +1336,29 @@ function EmailTimelineCard({
 	item: t,
 	canReply,
 	onReload,
+	onUnread,
 }: {
 	conversationId: string;
 	item: Item;
 	canReply: boolean;
 	onReload: () => Promise<void> | void;
+	onUnread: () => void;
 }) {
-	const router = useRouter();
-	const [showQuoted, setShowQuoted] = useState(false);
+	const { terms } = useFind();
+	const isFound = useIsFound(t.id);
+	// The words are only in what it quotes: that's shown too.
+	const inQuote =
+		isFound &&
+		t.type === "inbound" &&
+		!!t.quoted &&
+		matches(t.new_text ?? "", terms).length === 0 &&
+		matches(t.text ?? "", terms).length > 0;
+	const [quotedChoice, setShowQuoted] = useState<boolean | null>(null);
+	const showQuoted = quotedChoice ?? inQuote;
 	const [preferHtml, setPreferHtml] = useState(
 		t.type === "inbound" && Boolean(t.html) && !(t.new_text || t.text)?.trim(),
 	);
+	const [rowBusy, setRowBusy] = useState(false);
 
 	if (t.type === "origin") {
 		return (
@@ -1234,7 +1380,12 @@ function EmailTimelineCard({
 
 	if (t.type === "note") {
 		return (
-			<div className="rounded-xl border border-amber-500/30 bg-amber-500/[0.08] px-4 py-3 text-sm">
+			<div
+				className={cn(
+					"rounded-xl border border-amber-500/30 bg-amber-500/[0.08] px-4 py-3 text-sm",
+					isFound && FOUND_RING,
+				)}
+			>
 				<div className="mb-1.5 flex items-center gap-2 text-xs text-amber-900/80 dark:text-amber-200/80">
 					<StickyNote className="size-3.5 shrink-0" />
 					<span className="font-medium">{t.author.name ?? "Teammate"}</span>
@@ -1244,7 +1395,10 @@ function EmailTimelineCard({
 						<button
 							type="button"
 							aria-label="Delete note"
+							disabled={rowBusy}
 							onClick={async () => {
+								if (rowBusy) return;
+								setRowBusy(true);
 								try {
 									await deleteNoteFn({
 										data: { conversation: conversationId, id: t.id },
@@ -1253,16 +1407,20 @@ function EmailTimelineCard({
 									await onReload();
 								} catch (error) {
 									toast.error(await errorMessage(error));
+								} finally {
+									setRowBusy(false);
 								}
 							}}
-							className="rounded p-0.5 hover:bg-amber-500/15"
+							className="rounded p-0.5 hover:bg-amber-500/15 disabled:opacity-40"
 						>
 							<Trash2 className="size-3.5" />
 						</button>
 					)}
 				</div>
 				<p className="whitespace-pre-wrap break-words text-foreground">
-					<Ph>{t.text}</Ph>
+					<Ph>
+						<Found text={t.text} />
+					</Ph>
 				</p>
 			</div>
 		);
@@ -1279,7 +1437,7 @@ function EmailTimelineCard({
 			download_url?: string;
 		}[];
 		return (
-			<Card className="gap-3 px-3 py-3 sm:px-4 sm:py-3.5">
+			<Card className={cn("gap-3 px-3 py-3 sm:px-4 sm:py-3.5", isFound && FOUND_RING)}>
 				<div className="flex items-start gap-2.5">
 					<Avatar
 						name={nameOf(t.from)}
@@ -1288,7 +1446,9 @@ function EmailTimelineCard({
 					<div className="min-w-0 flex-1">
 						<div className="flex flex-wrap items-center gap-1.5">
 							<span className="truncate text-sm font-medium">
-								<Ph>{nameOf(t.from)}</Ph>
+								<Ph>
+									<Found text={nameOf(t.from)} />
+								</Ph>
 							</span>
 							{t.spam && (
 								<Badge
@@ -1333,13 +1493,18 @@ function EmailTimelineCard({
 							variant="ghost"
 							title="Mark this message unread"
 							aria-label="Mark unread"
+							disabled={rowBusy}
 							onClick={async () => {
+								if (rowBusy) return;
+								setRowBusy(true);
 								try {
 									await markMessageFn({ data: { id: t.id, read: false } });
 									toast.success("Marked unread");
-									await router.navigate({ to: "/received" });
+									onUnread();
 								} catch (error) {
 									toast.error(await errorMessage(error));
+								} finally {
+									setRowBusy(false);
 								}
 							}}
 						>
@@ -1372,10 +1537,13 @@ function EmailTimelineCard({
 						<>
 							<p className="text-sm leading-relaxed whitespace-pre-wrap break-words">
 								<Ph>
-									{textBody?.trim() ||
-										(htmlBody
-											? "HTML-only message."
-											: "Message body expired past retention.")}
+									{textBody?.trim() ? (
+										<Found text={textBody.trim()} />
+									) : htmlBody ? (
+										"HTML-only message."
+									) : (
+										"Message body expired past retention."
+									)}
 								</Ph>
 							</p>
 							{t.quoted && (
@@ -1383,7 +1551,7 @@ function EmailTimelineCard({
 									type="button"
 									className="flex w-fit items-center gap-1.5 rounded-md bg-muted px-2 py-0.5 text-xs text-muted-foreground hover:text-foreground"
 									aria-expanded={showQuoted}
-									onClick={() => setShowQuoted((w) => !w)}
+									onClick={() => setShowQuoted(!showQuoted)}
 								>
 									<Ellipsis className="size-3.5" />
 									{showQuoted ? "Hide quoted text" : "Show quoted text"}
@@ -1395,21 +1563,28 @@ function EmailTimelineCard({
 					{atts.length > 0 && (
 						<div className="flex flex-wrap gap-2">
 							{atts.map((a) => {
+								const rawUrl = a.download_url?.trim();
+								const safeUrl =
+									rawUrl &&
+									(/^https?:\/\//i.test(rawUrl) ||
+										(rawUrl.startsWith("/") && !rawUrl.startsWith("//")))
+										? rawUrl
+										: null;
 								const isImg =
-									a.download_url &&
+									safeUrl &&
 									(a.content_type?.startsWith("image/") ||
 										/\.(png|jpe?g|gif|webp)$/i.test(a.filename ?? ""));
 								if (isImg) {
 									return (
 										<a
 											key={a.id}
-											href={a.download_url}
+											href={safeUrl}
 											target="_blank"
-											rel="noreferrer"
+											rel="noopener noreferrer"
 											className="group relative block overflow-hidden rounded-lg border border-border"
 										>
 											<img
-												src={a.download_url}
+												src={safeUrl}
 												alt={a.filename ?? "Attachment"}
 												className="max-h-40 max-w-52 object-cover"
 												loading="lazy"
@@ -1420,12 +1595,12 @@ function EmailTimelineCard({
 										</a>
 									);
 								}
-								return a.download_url ? (
+								return safeUrl ? (
 									<a
 										key={a.id}
-										href={a.download_url}
+										href={safeUrl}
 										target="_blank"
-										rel="noreferrer"
+										rel="noopener noreferrer"
 										className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-muted/40 px-2.5 text-xs font-medium transition-colors hover:bg-muted"
 									>
 										<FileText className="size-3.5 text-muted-foreground" />
@@ -1458,7 +1633,12 @@ function EmailTimelineCard({
 
 	if (t.type === "reply") {
 		return (
-			<Card className="gap-2.5 border-brand/20 bg-brand/[0.03] px-3 py-3 sm:px-4 sm:py-3.5">
+			<Card
+				className={cn(
+					"gap-2.5 border-brand/20 bg-brand/[0.03] px-3 py-3 sm:px-4 sm:py-3.5",
+					isFound && FOUND_RING,
+				)}
+			>
 				<div className="flex items-start gap-2.5">
 					<Avatar
 						name={t.author.name ?? "Team"}
@@ -1509,7 +1689,9 @@ function EmailTimelineCard({
 					</div>
 				</div>
 				<p className="text-sm leading-relaxed whitespace-pre-wrap break-words sm:pl-9">
-					<Ph>{t.text}</Ph>
+					<Ph>
+						<Found text={t.text ?? ""} />
+					</Ph>
 				</p>
 			</Card>
 		);

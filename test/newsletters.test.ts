@@ -144,7 +144,10 @@ describe("newsletters", () => {
 		expect(row?.slug).toBe("summer-at-the-hotel");
 		const issueUrl = `https://mailroom.test/n/${n.slug}/summer-at-the-hotel`;
 		// Each email links to its web version.
-		const raw = readable(rawOf(aws.sends[0] as never));
+		// Both issues go at once: either may reach SES first.
+		const raw = aws.sends
+			.map((x) => readable(rawOf(x as never)))
+			.find((r) => r.includes("Subject: Summer at the hotel"));
 		expect(raw).toContain(`/n/${n.slug}/summer-at-the-hotel`);
 
 		const archive = await handleNewsletterPage(
@@ -229,9 +232,11 @@ describe("newsletters", () => {
 		const issue = await read("/autumn-offers");
 		expect(issue).toContain("For everyone");
 		expect(issue).toContain("Open column");
+		// Meant for whoever isn't on that plan: a visitor isn't.
+		expect(issue).toContain("FREE UPSELL");
 		expect(issue).toContain('property="og:image" content="https://img.test/open.png"');
 		for (const page of [issue, await read("")])
-			for (const hidden of ["PRO CODE", "PRO COLUMN", "FREE UPSELL", "vip.png"])
+			for (const hidden of ["PRO CODE", "PRO COLUMN", "vip.png"])
 				expect(page).not.toContain(hidden);
 	});
 

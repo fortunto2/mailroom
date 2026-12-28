@@ -2,8 +2,7 @@ import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 import { purge } from "@/server/cron";
 import { db, schema } from "@/server/db";
-import { inlineImagesOf } from "@/server/queries";
-import { createEmails, parseSend, storedContent } from "@/server/send";
+import { createEmails, inlineImagesOf, parseSend, storedContent } from "@/server/send";
 import { fakeOutside, seedOrg } from "./helpers";
 
 // A 1×1 PNG, and the same logo again under another name.

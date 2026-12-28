@@ -3,8 +3,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it } from "vitest";
-// create_organization loads it when it's called: here it's loaded with the file, so the first test to
-// use it doesn't spend its time limit on that.
+// create_organization loads this on first use, which takes seconds on a busy machine. Loaded here,
+// that time isn't counted against the first test that calls the tool.
 import "@/server/auth";
 import { db, schema } from "@/server/db";
 import { handleOAuth } from "@/server/mcp/oauth";
@@ -100,14 +100,20 @@ describe("MCP server", () => {
 		const id = (hooks as { id: string }[])[0]?.id;
 		const updated = await asOwner.callTool({
 			name: "update_webhook",
-			arguments: { id, events: ["email.delivered", "email.bounced"] },
+			arguments: {
+				id,
+				events: ["email.delivered", "email.bounced"],
+				skip_stale_retries: true,
+			},
 		});
 		expect(updated.isError).toBeFalsy();
 		expect(JSON.stringify(updated)).not.toMatch(/whsec_/);
 		const after = json(await asOwner.callTool({ name: "list_webhooks", arguments: {} })) as {
 			events: string[];
+			skip_stale_retries: boolean;
 		}[];
 		expect(after[0]?.events).toEqual(["email.delivered", "email.bounced"]);
+		expect(after[0]?.skip_stale_retries).toBe(true);
 		const memberUpdate = await asMember.callTool({
 			name: "update_webhook",
 			arguments: { id, enabled: false },

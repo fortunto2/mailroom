@@ -1,14 +1,17 @@
 import { waitUntil } from "cloudflare:workers";
-import { and, asc, eq, gte, inArray, lte, sql } from "drizzle-orm";
+import { and, asc, eq, gt, gte, inArray, isNotNull, lte, or, sql } from "drizzle-orm";
+import { isPrivateWebhookHost } from "../lib/safe-url";
 import { utf8Base64 } from "./aws/mime";
 import { orgOf } from "./brands";
-import { batch, db, type Statement, schema } from "./db";
+import { batch, db, raw, schema } from "./db";
+import { retrying } from "./db/retry";
 import { iso } from "./time";
 
 /**
  * Webhooks: each organization's endpoints get its emails' events, in Resend's shape and signed
  * the Standard Webhooks way (svix-* headers too, so Resend's and Svix's verifiers work). A
  * delivery is tried at once; failures are retried by the cron on Svix's schedule, then given up.
+ * An endpoint can have retries about a conversation that was dealt with skipped (webhook-stale.ts).
  */
 
 export const WEBHOOK_EVENTS = [
@@ -64,10 +67,10 @@ export function newSecret() {
 
 /** Standard Webhooks' signature: base64 HMAC-SHA256 of «id.timestamp.body». */
 export async function sign(secret: string, id: string, timestamp: number, body: string) {
-	const raw = Uint8Array.from(atob(secret.replace(/^whsec_/, "")), (c) => c.charCodeAt(0));
+	const bytes = Uint8Array.from(atob(secret.replace(/^whsec_/, "")), (c) => c.charCodeAt(0));
 	const key = await crypto.subtle.importKey(
 		"raw",
-		raw,
+		bytes,
 		{ name: "HMAC", hash: "SHA-256" },
 		false,
 		["sign"],
@@ -149,28 +152,43 @@ export function payloadOf(
 	};
 }
 
+/** An event's deliveries, ready: the statements that record them, and their first try after. */
+export interface PreparedEvent {
+	statements: Parameters<typeof batch>[0];
+	/** Tries each one now, in the background; the cron takes any that never answers. Never throws. */
+	attempt: () => Promise<void>;
+}
+
+const NOTHING: PreparedEvent = { statements: [], attempt: async () => {} };
+
 /**
  * An email's event (of a brand) for its organization's webhooks: recorded for each subscribed endpoint and
  * tried right away (in the background).
  */
-export async function emitEvent(
+export async function emitEvent(...event: Parameters<typeof prepareEvent>) {
+	const { statements, attempt } = await prepareEvent(...event);
+	if (!statements.length) return;
+	await retrying(() => batch(statements));
+	await attempt();
+}
+
+/**
+ * The same, for a caller that records it with its own writes: in one batch, the event and its
+ * deliveries are both saved or neither is.
+ */
+export async function prepareEvent(
 	organizationId: string,
 	type: WebhookEvent,
 	emailId: string,
 	data: Record<string, unknown>,
 	now = Date.now(),
 	email?: EmailSummary | null,
-	/** What the event tells of, written with its deliveries in one transaction. */
-	commit: Statement[] = [],
-) {
+): Promise<PreparedEvent> {
 	// A brand's events go to its organization's webhooks (not to an inbox's own: those get only
 	// their inbox's conversation events, emitInboxEvent).
 	const org = await orgOf(organizationId);
 	const hooks = (await hooksOf(org)).filter((h) => h.events.includes(type) && !h.inbox_id);
-	if (!hooks.length) {
-		await batch(commit);
-		return;
-	}
+	if (!hooks.length) return NOTHING;
 	const summary =
 		email ??
 		(await db
@@ -200,7 +218,7 @@ export async function emitEvent(
 			now,
 		),
 	);
-	await queue(hooks, emailId, type, payload, now, commit);
+	return prepareDeliveries(hooks, emailId, type, payload, now);
 }
 
 /**
@@ -227,20 +245,21 @@ export async function emitInboxEvent(
 	const about = (data.message_id ?? data.reply_id ?? data.draft_id ?? data.conversation_id) as
 		| string
 		| undefined;
-	await queue(hooks, about ?? null, type, payload, now);
+	const { statements, attempt } = prepareDeliveries(hooks, about ?? null, type, payload, now);
+	await retrying(() => batch(statements));
+	await attempt();
 }
 
 type Hook = typeof schema.webhooks.$inferSelect;
 
-/** Records a delivery for each endpoint and tries it right away (in the background). */
-async function queue(
+/** A delivery for each endpoint, and its first try. */
+function prepareDeliveries(
 	hooks: Hook[],
 	emailId: string | null,
 	type: string,
 	payload: string,
 	now: number,
-	commit: Statement[] = [],
-) {
+): PreparedEvent {
 	const rows = hooks.map((h) => ({
 		id: `msg_${crypto.randomUUID().replace(/-/g, "")}`,
 		webhook_id: h.id,
@@ -254,22 +273,63 @@ async function queue(
 		next_attempt_at: iso(h.down_since ? now + DOWN_WAIT_MS : now + IN_FLIGHT_MS),
 		created_at: iso(now),
 	}));
-	// Each webhook_deliveries row binds 9 parameters: chunk at 10 rows (90 <= D1's 100 limit).
-	const inserts: Statement[] = [];
-	for (let i = 0; i < rows.length; i += 10)
-		inserts.push(db.insert(schema.webhookDeliveries).values(rows.slice(i, i + 10)));
-	await batch([...commit, ...inserts]);
-	const attempt = Promise.all(
-		rows.map((r) => {
-			const hook = hooks.find((h) => h.id === r.webhook_id);
-			return hook && !hook.down_since ? deliverOne({ ...r, attempts: 0 }, hook) : null;
-		}),
-	).catch((error) => console.error("webhooks: first try failed", error));
+	// An endpoint deleted since it was read (they're cached a few seconds) is skipped, not an
+	// error that would undo what's saved with it; a repeated try finds its own row.
+	const statements = rows.map((r) =>
+		raw(
+			`INSERT OR IGNORE INTO webhook_deliveries (id, webhook_id, organization_id, email_id, event_type, payload, status, next_attempt_at, created_at)
+			SELECT ?1, id, ?3, ?4, ?5, ?6, ?7, ?8, ?9 FROM webhooks WHERE id = ?2`,
+			r.id,
+			r.webhook_id,
+			r.organization_id,
+			r.email_id,
+			r.event_type,
+			r.payload,
+			r.status,
+			r.next_attempt_at,
+			r.created_at,
+		),
+	);
+	const attempt = async () => {
+		const tries = Promise.all(
+			rows.map((r) => {
+				const hook = hooks.find((h) => h.id === r.webhook_id);
+				return hook && !hook.down_since ? deliverOne({ ...r, attempts: 0 }, hook) : null;
+			}),
+		).catch((error) => console.error("webhooks: first try failed", error));
+		try {
+			waitUntil(tries);
+		} catch {
+			await tries;
+		}
+	};
+	return { statements, attempt };
+}
+
+/** Outbound webhook retries in flight at once: leaves room under Workers' 6-connection limit for D1. */
+const RETRY_CONCURRENCY = 5;
+/** No try starts this close to the end of its claim: one takes up to 10 s, and its writes. */
+const LAST_TRY_MS = 15_000;
+
+/** Reads at most `maxChars` of a response body and cancels the rest so huge responses cannot OOM. */
+async function readBoundedText(res: Response, maxChars = 500): Promise<string> {
+	if (!res.body) return (await res.text().catch(() => "")).slice(0, maxChars);
+	const reader = res.body.getReader();
+	const decoder = new TextDecoder();
+	let out = "";
 	try {
-		waitUntil(attempt);
+		while (out.length < maxChars) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			out += decoder.decode(value, { stream: true });
+		}
+		out += decoder.decode();
 	} catch {
-		await attempt;
+		// Best-effort snippet only.
+	} finally {
+		await reader.cancel().catch(() => {});
 	}
+	return out.slice(0, maxChars);
 }
 
 /** Tries one delivery and records how it went. */
@@ -281,56 +341,62 @@ export async function deliverOne(
 ) {
 	let status = 0;
 	let body = "";
-	try {
-		const res = await fetcher(hook.url, {
-			method: "POST",
-			headers: await signedHeaders(hook.secret, d.id, d.payload, now),
-			body: d.payload,
-			redirect: "manual",
-			signal: AbortSignal.timeout(10_000),
-		});
-		status = res.status;
-		body = (await res.text().catch(() => "")).slice(0, 500);
-	} catch (error) {
-		body = error instanceof Error ? error.message : String(error);
+	if (isPrivateWebhookHost(hook.url)) {
+		body = "refused: private or local webhook host";
+	} else {
+		try {
+			const res = await fetcher(hook.url, {
+				method: "POST",
+				headers: await signedHeaders(hook.secret, d.id, d.payload, now),
+				body: d.payload,
+				redirect: "manual",
+				signal: AbortSignal.timeout(10_000),
+			});
+			status = res.status;
+			body = await readBoundedText(res, 500);
+		} catch (error) {
+			body = error instanceof Error ? error.message : String(error);
+		}
 	}
 	const attempts = d.attempts + 1;
 	const ok = status >= 200 && status < 300;
 	const wait = RETRY_AFTER_S[attempts - 1];
-	await db
-		.update(schema.webhookDeliveries)
-		.set(
-			ok
-				? {
-						status: "delivered",
-						attempts,
-						response_status: status,
-						response_body: body,
-						delivered_at: iso(now),
-						next_attempt_at: null,
-					}
-				: wait === undefined
+	await retrying(() =>
+		db
+			.update(schema.webhookDeliveries)
+			.set(
+				ok
 					? {
-							status: "failed",
+							status: "delivered",
 							attempts,
-							response_status: status || null,
+							response_status: status,
 							response_body: body,
+							delivered_at: iso(now),
 							next_attempt_at: null,
 						}
-					: {
-							attempts,
-							response_status: status || null,
-							response_body: body,
-							next_attempt_at: iso(now + wait * 1000),
-						},
-		)
-		// A delivery that already went (another try answered first) stays delivered.
-		.where(
-			and(
-				eq(schema.webhookDeliveries.id, d.id),
-				sql`${schema.webhookDeliveries.status} <> 'delivered'`,
+					: wait === undefined
+						? {
+								status: "failed",
+								attempts,
+								response_status: status || null,
+								response_body: body,
+								next_attempt_at: null,
+							}
+						: {
+								attempts,
+								response_status: status || null,
+								response_body: body,
+								next_attempt_at: iso(now + wait * 1000),
+							},
+			)
+			// A delivery that already went (another try answered first) stays delivered.
+			.where(
+				and(
+					eq(schema.webhookDeliveries.id, d.id),
+					sql`${schema.webhookDeliveries.status} <> 'delivered'`,
+				),
 			),
-		);
+	);
 	if (hook.id) await recordHealth(hook.id, ok, now);
 	return ok;
 }
@@ -341,24 +407,33 @@ export async function deliverOne(
  */
 async function recordHealth(webhookId: string, ok: boolean, now: number) {
 	const h = schema.webhooks;
+	if (ok) {
+		// Only write and bust the hooks cache when recovering from prior failures or Down state.
+		const [row] = await retrying(() =>
+			db
+				.update(h)
+				.set({ failures: 0, down_since: null })
+				.where(and(eq(h.id, webhookId), or(gt(h.failures, 0), isNotNull(h.down_since))))
+				.returning({ org: h.organization_id }),
+		);
+		if (row) forgetHooks(row.org);
+		return;
+	}
 	const [row] = await db
 		.update(h)
-		.set(
-			ok
-				? { failures: 0, down_since: null }
-				: {
-						failures: sql`${h.failures} + 1`,
-						down_since: sql`CASE WHEN ${h.down_since} IS NULL AND ${h.failures} + 1 >= ${DOWN_AFTER} THEN ${iso(now)} ELSE ${h.down_since} END`,
-					},
-		)
+		.set({
+			failures: sql`${h.failures} + 1`,
+			down_since: sql`CASE WHEN ${h.down_since} IS NULL AND ${h.failures} + 1 >= ${DOWN_AFTER} THEN ${iso(now)} ELSE ${h.down_since} END`,
+		})
 		.where(eq(h.id, webhookId))
 		.returning({ org: h.organization_id, down: h.down_since, failures: h.failures });
-	if (row && (ok ? row.failures === 0 : row.failures === DOWN_AFTER)) forgetHooks(row.org);
+	if (row && row.failures === DOWN_AFTER) forgetHooks(row.org);
 }
 
 /**
  * Sends again every delivery of an endpoint that was given up in the last `days` (up to 1,000):
- * after fixing it, nothing is lost. The cron sends them, oldest first.
+ * after fixing it, nothing is lost. The cron sends them, oldest first. Skipped ones aren't failed:
+ * they stay skipped.
  */
 export async function replayFailed(
 	organizationId: string,
@@ -381,26 +456,71 @@ export async function replayFailed(
 		.orderBy(asc(w.created_at))
 		.limit(1000);
 	for (let i = 0; i < ids.length; i += 90)
-		await db
-			.update(w)
-			.set({
-				status: "pending",
-				// One more try each, then given up again if it still fails.
-				attempts: MAX_DELIVERY_ATTEMPTS - 1,
-				next_attempt_at: iso(now),
-			})
-			.where(
-				inArray(
-					w.id,
-					ids.slice(i, i + 90).map((r) => r.id),
+		await retrying(() =>
+			db
+				.update(w)
+				.set({
+					status: "pending",
+					// One more try each, then given up again if it still fails.
+					attempts: MAX_DELIVERY_ATTEMPTS - 1,
+					next_attempt_at: iso(now),
+				})
+				.where(
+					inArray(
+						w.id,
+						ids.slice(i, i + 90).map((r) => r.id),
+					),
 				),
-			);
+		);
 	return ids.length;
+}
+
+type Due = typeof schema.webhookDeliveries.$inferSelect;
+
+/**
+ * Marks the retries that no longer matter as skipped and answers their ids: they aren't sent, and
+ * the endpoint's health doesn't change. If that can't be told or saved, none is: they're sent.
+ */
+async function skipStale(claimed: Due[], claim: string, now: number): Promise<Set<string>> {
+	const w = schema.webhookDeliveries;
+	try {
+		const { STALE_EVENT, staleRetries } = await import("./webhook-stale");
+		// Never a first try, even one the cron makes (the endpoint was Down, or a Worker died).
+		const retries = claimed.filter((d) => d.attempts > 0 && d.event_type === STALE_EVENT);
+		if (!retries.length) return new Set();
+		const stale = await staleRetries(retries, now);
+		if (!stale.size) return new Set();
+		const reasons = JSON.stringify(Object.fromEntries(stale));
+		await retrying(() =>
+			db
+				.update(w)
+				.set({
+					status: "skipped",
+					skip_reason: sql`(SELECT value FROM json_each(${reasons}) WHERE key = webhook_deliveries.id)`,
+					next_attempt_at: null,
+				})
+				.where(
+					and(
+						sql`${w.id} IN (SELECT key FROM json_each(${reasons}))`,
+						// Still this run's: someone may have pressed "Send again" meanwhile.
+						eq(w.status, "pending"),
+						eq(w.next_attempt_at, claim),
+					),
+				),
+		);
+		return new Set(stale.keys());
+	} catch (error) {
+		console.error("webhooks: stale retries not checked, sending them", error);
+		const { reportError } = await import("./sentry");
+		await reportError(error).catch(() => {});
+		return new Set();
+	}
 }
 
 /** Cron: deliveries due for another try. */
 export async function retryDueDeliveries(now = Date.now(), fetcher: typeof fetch = fetch) {
 	const w = schema.webhookDeliveries;
+	const started = Date.now();
 	const due = await db
 		.select({
 			d: w,
@@ -408,6 +528,7 @@ export async function retryDueDeliveries(now = Date.now(), fetcher: typeof fetch
 			url: schema.webhooks.url,
 			secret: schema.webhooks.secret,
 			enabled: schema.webhooks.enabled,
+			skipStale: schema.webhooks.skip_stale_retries,
 		})
 		.from(w)
 		.innerJoin(schema.webhooks, eq(schema.webhooks.id, w.webhook_id))
@@ -415,13 +536,14 @@ export async function retryDueDeliveries(now = Date.now(), fetcher: typeof fetch
 		.orderBy(asc(w.next_attempt_at))
 		.limit(PER_RUN);
 	// Claimed first (moved past this run), so two crons overlapping never try one twice.
+	const claim = iso(now + IN_FLIGHT_MS);
 	const claimed = new Set<string>();
 	const ids = due.map((x) => x.d.id);
 	// 90 at a time: D1 takes 100 parameters a statement.
 	for (let i = 0; i < ids.length; i += 90)
 		for (const r of await db
 			.update(w)
-			.set({ next_attempt_at: iso(now + IN_FLIGHT_MS) })
+			.set({ next_attempt_at: claim })
 			.where(
 				and(
 					inArray(w.id, ids.slice(i, i + 90)),
@@ -431,28 +553,44 @@ export async function retryDueDeliveries(now = Date.now(), fetcher: typeof fetch
 			)
 			.returning({ id: w.id }))
 			claimed.add(r.id);
+	const mine = due.filter((x) => claimed.has(x.d.id));
+	const checked = mine.filter((x) => x.enabled && x.skipStale).map((x) => x.d);
+	const skipped = checked.length ? await skipStale(checked, claim, now) : new Set<string>();
+	const work = mine.filter((x) => !skipped.has(x.d.id));
+	let cursor = 0;
+	let tried = 0;
 	let delivered = 0;
-	await Promise.all(
-		due.map(async ({ d, hookId, url, secret, enabled }) => {
-			if (!claimed.has(d.id)) return;
+	const worker = async () => {
+		// With slow endpoints the claims would run out before the list does, and the next cron would
+		// post the rest at the same time as this one: they're left for it instead.
+		while (Date.now() - started < IN_FLIGHT_MS - LAST_TRY_MS) {
+			const item = work[cursor++];
+			if (!item) return;
+			tried++;
+			const { d, hookId, url, secret, enabled } = item;
 			if (!enabled) {
-				await db
-					.update(w)
-					.set({
-						status: "failed",
-						response_body: "endpoint disabled",
-						next_attempt_at: null,
-					})
-					.where(eq(w.id, d.id));
-				return;
+				await retrying(() =>
+					db
+						.update(w)
+						.set({
+							status: "failed",
+							response_body: "endpoint disabled",
+							next_attempt_at: null,
+						})
+						.where(eq(w.id, d.id)),
+				);
+				continue;
 			}
 			if (await deliverOne(d, { id: hookId, url, secret }, fetcher, now)) delivered++;
-		}),
+		}
+	};
+	await Promise.all(
+		Array.from({ length: Math.min(RETRY_CONCURRENCY, work.length) }, () => worker()),
 	);
-	return { tried: due.length, delivered };
+	return { tried, delivered, skipped: skipped.size };
 }
 
-/** Sends again a delivery (any state), as a new try. */
+/** Sends again a delivery (any state, skipped too), as a new try. */
 export async function replayDelivery(organizationId: string, deliveryId: string) {
 	const w = schema.webhookDeliveries;
 	const row = await db
@@ -467,8 +605,14 @@ export async function replayDelivery(organizationId: string, deliveryId: string)
 		.where(and(eq(w.id, deliveryId), eq(w.organization_id, organizationId)))
 		.get();
 	if (!row) return null;
-	await db.update(w).set({ status: "pending" }).where(eq(w.id, deliveryId));
-	return deliverOne({ ...row.d, attempts: Math.max(0, row.d.attempts - 1) }, row);
+	const now = Date.now();
+	await retrying(() =>
+		db
+			.update(w)
+			.set({ status: "pending", skip_reason: null, next_attempt_at: iso(now + IN_FLIGHT_MS) })
+			.where(eq(w.id, deliveryId)),
+	);
+	return deliverOne({ ...row.d, attempts: Math.max(0, row.d.attempts - 1) }, row, fetch, now);
 }
 
 /** A test event to one endpoint. */

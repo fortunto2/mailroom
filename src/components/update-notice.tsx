@@ -54,26 +54,29 @@ export function GitHubMark({ className }: { className?: string }) {
 	);
 }
 
+const safeExternalUrl = (url: string | null | undefined, fallback = REPO_URL): string =>
+	url && /^https?:\/\//i.test(url.trim()) ? url.trim() : fallback;
+
 /** The sidebar's quiet link to Mailroom on GitHub, with the running version. */
 export function RepoLink({ me }: { me: Me }) {
 	const status = useVersionStatus(me.isAdmin);
 	const update = status?.updateAvailable ? status.latest : null;
 	return (
 		<a
-			href={update ? update.url : REPO_URL}
+			href={safeExternalUrl(update ? update.url : REPO_URL)}
 			target="_blank"
-			rel="noreferrer"
+			rel="noopener noreferrer"
 			title={
 				update ? `Mailroom ${update.version} is out: see what's new` : "Mailroom on GitHub"
 			}
-			className="group flex h-7 items-center gap-2 rounded-md px-2 text-xs text-faint transition-colors hover:bg-accent hover:text-muted-foreground"
+			className="group flex h-7 items-center gap-2 rounded-md px-2 text-xs text-faint transition-colors hover:bg-accent hover:text-muted-foreground rail:justify-center rail:px-0"
 		>
-			<GitHubMark className="size-3.5 shrink-0" />
-			<span className="flex-1 truncate">Mailroom {VERSION}</span>
+			<GitHubMark className={cn("size-3.5 shrink-0", update && "rail:text-brand")} />
+			<span className="flex-1 truncate rail:sr-only">Mailroom {VERSION}</span>
 			{update ? (
 				<span
 					className={cn(
-						"rounded-full px-1.5 py-px text-[11px] font-medium",
+						"rounded-full px-1.5 py-px text-[11px] font-medium rail:hidden",
 						status?.securityUpdate
 							? "bg-destructive/12 text-destructive"
 							: "bg-brand/12 text-brand",
@@ -82,7 +85,7 @@ export function RepoLink({ me }: { me: Me }) {
 					{status?.securityUpdate ? "Security" : "Update"}
 				</span>
 			) : (
-				<ArrowUpRight className="size-3 shrink-0 opacity-0 transition-opacity group-hover:opacity-100" />
+				<ArrowUpRight className="size-3 shrink-0 opacity-0 transition-opacity group-hover:opacity-100 rail:hidden" />
 			)}
 		</a>
 	);
@@ -149,9 +152,9 @@ export function UpdateNotice({ me }: { me: Me }) {
 					size="sm"
 				>
 					<a
-						href={latest.url}
+						href={safeExternalUrl(latest.url)}
 						target="_blank"
-						rel="noreferrer"
+						rel="noopener noreferrer"
 					>
 						What's new
 					</a>
@@ -162,9 +165,9 @@ export function UpdateNotice({ me }: { me: Me }) {
 					variant="outline"
 				>
 					<a
-						href={status?.upgradeUrl}
+						href={safeExternalUrl(status?.upgradeUrl)}
 						target="_blank"
-						rel="noreferrer"
+						rel="noopener noreferrer"
 					>
 						How to update
 					</a>
@@ -191,18 +194,18 @@ export function SecurityUpdateBanner({ me }: { me: Me }) {
 				Mailroom {status.latest.version} fixes a security problem. This deployment runs{" "}
 				{status.current}: update it soon.{" "}
 				<a
-					href={status.latest.url}
+					href={safeExternalUrl(status.latest.url)}
 					target="_blank"
-					rel="noreferrer"
+					rel="noopener noreferrer"
 					className="font-medium underline underline-offset-4"
 				>
 					What's fixed
 				</a>{" "}
 				·{" "}
 				<a
-					href={status.upgradeUrl}
+					href={safeExternalUrl(status.upgradeUrl)}
 					target="_blank"
-					rel="noreferrer"
+					rel="noopener noreferrer"
 					className="font-medium underline underline-offset-4"
 				>
 					How to update

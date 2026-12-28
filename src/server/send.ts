@@ -1,12 +1,15 @@
 import { and, eq, gte, inArray, lt, or, type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
 import { refuseFile } from "../lib/file-safety";
+import { isPrivateWebhookHost } from "../lib/safe-url";
+import { parseWhen, WHEN_HELP } from "../lib/schedule-time";
 import { suppressedAmong, undeliverable } from "./address-checks";
 import { bareAddress, buildMime, encodeAddress, utf8Base64 } from "./aws/mime";
 import { NoAnswerError, SesError, sendRaw } from "./aws/ses";
 import { sha256Hex } from "./aws/sigv4";
 import { credentialsRefused, credentialsWorked } from "./aws-health";
 import { brandIds, brandIn } from "./brands";
+import { ALL_BROADCASTS_GROUP } from "./contacts";
 import { bump } from "./counters";
 import { batch, chunk, db, schema } from "./db";
 import { retrying } from "./db/retry";
@@ -22,6 +25,16 @@ import { inScope } from "./queries";
 import { advanceStatus } from "./status";
 import { dayOf, iso } from "./time";
 import { ownTracking, trackHtml, trackingBase } from "./tracking";
+import {
+	type ActiveTransport,
+	assertSameAccount,
+	externalTransport,
+	isExternalId,
+	recordExternalSend,
+	refusal,
+	sendThrough,
+	TransportError,
+} from "./transports";
 import { GROUP, unsubscribedAmong, withUnsubscribe } from "./unsubscribes";
 import { emitEvent } from "./webhooks";
 
@@ -39,13 +52,18 @@ export const MARKETING_GROUP = "marketing";
 
 // ── Input (Resend's shape, so Resend's SDKs work against Mailroom) ─────────────
 
+const BARE_EMAIL = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/;
+const NAMED_EMAIL = /^[^<]*<[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+>\s*$/;
+
 const address = z
 	.string()
 	.trim()
 	.max(320)
 	.refine(
-		// No line breaks anywhere: "Name <a@b>\r\nBcc: …" would add a header to the message.
-		(a) => !/[\r\n\0]/.test(a) && /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(bareAddress(a)),
+		// No line breaks anywhere and only a single address: "<good@domain>, <spoof@other>" is refused.
+		(a) =>
+			!/[\r\n\0]/.test(a) &&
+			(a.includes("<") || a.includes(">") ? NAMED_EMAIL.test(a) : BARE_EMAIL.test(a)),
 		"is not a valid email address",
 	);
 const addresses = z
@@ -71,15 +89,25 @@ const content = z
 			: utf8Base64(Uint8Array.from(Array.isArray(v) ? v : v.data)),
 	);
 
+const noLineBreak = (s: string) => !/[\r\n\0]/.test(s);
+const headerToken = z
+	.string()
+	.max(255)
+	.refine(noLineBreak, "may not contain line breaks or NUL bytes");
+
 const attachment = z
 	.object({
-		filename: z.string().min(1).max(255),
+		filename: z
+			.string()
+			.min(1)
+			.max(255)
+			.refine(noLineBreak, "filename may not contain line breaks"),
 		content: content.optional(),
 		path: z.string().url().optional(),
-		content_type: z.string().optional(),
-		contentType: z.string().optional(),
-		content_id: z.string().optional(),
-		contentId: z.string().optional(),
+		content_type: headerToken.optional(),
+		contentType: headerToken.optional(),
+		content_id: headerToken.optional(),
+		contentId: headerToken.optional(),
 	})
 	.refine((a) => a.content || a.path, "an attachment needs content or path");
 
@@ -102,6 +130,9 @@ export const sendSchema = z
 		/** Adds a one-click unsubscribe from this group (src/server/unsubscribes.ts). */
 		unsubscribe_group: z.string().regex(GROUP, GROUP_MESSAGE).optional(),
 		unsubscribeGroup: z.string().regex(GROUP, GROUP_MESSAGE).optional(),
+		/** Only to people who get this topic (Resend's); its unsubscribe link opts out of it. */
+		topic_id: z.string().max(100).nullish(),
+		topicId: z.string().max(100).nullish(),
 		/** The brand it's from (id, slug or external id); without it, the From domain's brand. */
 		brand: z.string().trim().min(1).max(200).optional(),
 		/** Runs every check and answers what would happen, without recording or sending. */
@@ -109,7 +140,14 @@ export const sendSchema = z
 		/** Set by applyTemplate (src/server/templates.ts): the template it was made from. */
 		template_id: z.string().max(200).optional(),
 	})
-	.refine((v) => v.html !== undefined || v.text !== undefined, "html or text is required");
+	.refine((v) => v.html !== undefined || v.text !== undefined, "html or text is required")
+	.refine(
+		(v) => !topicIn(v) || !(v.unsubscribe_group ?? v.unsubscribeGroup),
+		"topic_id and unsubscribe_group both say who may get it: give one",
+	);
+
+const topicIn = (v: { topic_id?: string | null; topicId?: string | null }) =>
+	v.topic_id ?? v.topicId ?? null;
 
 type Parsed = z.output<typeof sendSchema>;
 
@@ -124,7 +162,7 @@ export function parseSend(body: unknown, where = ""): Parsed {
 /** Total recipients per email (SES takes 50). */
 const MAX_RECIPIENTS = 50;
 /** A queued email's stored payload (with its attachments) at most, compressed. */
-export const MAX_QUEUED_BYTES = 1_500_000;
+const MAX_QUEUED_BYTES = 1_500_000;
 /** Scheduling is up to 30 days ahead (as Resend). */
 const MAX_SCHEDULE_MS = 30 * 86_400_000;
 
@@ -135,6 +173,13 @@ export interface StoredContent {
 	/** Only while queued: what will be attached. */
 	attachments?: { filename: string; content: string; contentType?: string; contentId?: string }[];
 }
+
+/** Waits for a send's turn at its account's rate; `throttled`: SES just said it's too fast. */
+export type Gate = (
+	brandId: string,
+	pace?: { key: string; perSecond: number },
+	throttled?: boolean,
+) => Promise<void>;
 
 export interface SendOptions {
 	source?: "api" | "dashboard" | "system" | "mcp" | "automation" | "agent";
@@ -148,10 +193,13 @@ export interface SendOptions {
 	/** Skip the DNS checks (tests, the platform's own emails). */
 	skipDns?: boolean;
 	/** Waits for the account's rate before each SES call (the Dispatcher's gate), given the
-	 * brand (its organization may send through its own account, paced apart). */
-	gate?: (brandId: string) => Promise<void>;
+	 * brand (its organization may send through its own account, paced apart) or the pace of the
+	 * other provider it sends through. */
+	gate?: Gate;
 	/** Check only: nothing is recorded or sent (`sandbox: true`). */
 	sandbox?: boolean;
+	/** The automation and the step (its id) it's from. */
+	automation?: { id: string; step: string };
 }
 
 export interface Prepared {
@@ -170,9 +218,32 @@ const b64Size = (b64: string) =>
 /** SES takes messages up to 40 MB; an attachment fetched by its path can't be bigger. */
 const MAX_FETCHED = 40 * 1024 * 1024;
 
+const MAX_ATTACHMENT_REDIRECTS = 5;
+
 async function fetchAttachment(path: string): Promise<string> {
 	if (!/^https?:\/\//i.test(path)) throw validation("attachment path must be an http(s) URL");
-	const res = await fetch(path, { signal: AbortSignal.timeout(15_000) });
+	let current = path;
+	let res: Response | null = null;
+	for (let hop = 0; hop <= MAX_ATTACHMENT_REDIRECTS; hop++) {
+		if (isPrivateWebhookHost(current))
+			throw validation("attachment path must not point to a private or local address");
+		const r = await fetch(current, {
+			redirect: "manual",
+			signal: AbortSignal.timeout(15_000),
+		});
+		if (r.status >= 300 && r.status < 400) {
+			const loc = r.headers.get("location");
+			r.body?.cancel().catch(() => {});
+			if (!loc) throw validation(`attachment ${path} redirected with no Location header`);
+			if (hop === MAX_ATTACHMENT_REDIRECTS)
+				throw validation(`attachment ${path} redirected too many times`);
+			current = new URL(loc, current).toString();
+			continue;
+		}
+		res = r;
+		break;
+	}
+	if (!res) throw validation(`attachment ${path} could not be fetched`);
 	if (!res.ok) throw validation(`attachment ${path} answered ${res.status}`);
 	const tooBig = () => validation(`attachment ${path} is over 40 MB`);
 	if (Number(res.headers.get("content-length") ?? 0) > MAX_FETCHED) throw tooBig();
@@ -210,6 +281,8 @@ function refuseAttachment(
 	f: { filename: string; content: string; contentType?: string },
 	i: number,
 ) {
+	if (b64Size(f.content) > MAX_FETCHED)
+		throw validation(`attachments.${i} (${f.filename}): attachment is over 40 MB`);
 	let bytes: Uint8Array;
 	try {
 		bytes = Uint8Array.from(atob(f.content), (c) => c.charCodeAt(0));
@@ -229,8 +302,8 @@ function refuseAttachment(
 
 function parseSchedule(value: string | undefined, now: number): number | null {
 	if (!value) return null;
-	const at = Date.parse(value);
-	if (Number.isNaN(at)) throw validation("scheduled_at must be an ISO 8601 date");
+	const at = parseWhen(value, now);
+	if (at === null) throw validation(`scheduled_at must be ${WHEN_HELP}`);
 	if (at > now + MAX_SCHEDULE_MS) throw validation("scheduled_at can be up to 30 days ahead");
 	return at <= now ? null : at;
 }
@@ -322,8 +395,11 @@ export async function prepare(ctx: OrgContext, input: Parsed, o: SendOptions): P
 			unsubscribe_group:
 				input.unsubscribe_group ??
 				input.unsubscribeGroup ??
+				(topicIn(input) ? `topic:${topicIn(input)}` : null) ??
 				(domain.purpose === "marketing" ? MARKETING_GROUP : null),
 			template_id: input.template_id ?? null,
+			automation_id: o.automation?.id ?? null,
+			automation_step: o.automation?.step ?? null,
 		},
 		content,
 		...(await describeAttachments(files)),
@@ -394,8 +470,13 @@ async function dropRecipients(ctx: OrgContext, prepared: Prepared[], o: SendOpti
 	const why = { ...rejected, ...dead, ...walled, ...suppressed };
 	// Who left each email's unsubscribe group (only that group's emails skip them).
 	const left = new Map<string, Set<string>>();
-	for (const g of new Set(prepared.map((p) => p.row.unsubscribe_group).filter(Boolean)))
-		left.set(g as string, await unsubscribedAmong(ctx.id, g as string, bare));
+	for (const g of new Set(prepared.map((p) => p.row.unsubscribe_group).filter(Boolean))) {
+		const out = await unsubscribedAmong(ctx.id, g as string, bare);
+		if (g?.startsWith("topic:"))
+			for (const a of await (await import("./contacts")).notOptedIn(ctx.id, g, bare))
+				out.add(a);
+		left.set(g as string, out);
+	}
 	if (!Object.keys(why).length && ![...left.values()].some((l) => l.size)) return;
 	for (const p of prepared) {
 		const gone = left.get(p.row.unsubscribe_group ?? "") ?? new Set<string>();
@@ -439,6 +520,120 @@ export function recipientsOf(
 		(list ?? []).filter((a) => !dropped[bareAddress(a).toLowerCase()]);
 	return { to: keep(row.to), cc: keep(row.cc), bcc: keep(row.bcc) };
 }
+
+type EmailRow = typeof schema.emails.$inferSelect;
+
+/**
+ * Who left since these emails were queued (a broadcast goes out over hours): of each email, the
+ * recipients now suppressed or out of its unsubscribe group, with why. A broadcast also leaves out
+ * whoever left all of them, not only its topic. Two reads by primary key for the whole claim,
+ * however many brands and groups are in it: the addresses travel as one JSON parameter.
+ */
+export async function leftSince(rows: EmailRow[]): Promise<Map<string, Record<string, string>>> {
+	const out = new Map<string, Record<string, string>>();
+	const people = rows.flatMap((row) => {
+		const { to, cc, bcc } = recipientsOf(row);
+		const groups = new Set([
+			...(row.unsubscribe_group ? [row.unsubscribe_group] : []),
+			...(row.broadcast_id ? [ALL_BROADCASTS_GROUP] : []),
+		]);
+		return [...to, ...cc, ...bcc].map((a) => ({
+			id: row.id,
+			brand: row.organization_id,
+			address: bareAddress(a).toLowerCase(),
+			groups: [...groups],
+		}));
+	});
+	if (!people.length) return out;
+	const keys = (list: string[][]) =>
+		JSON.stringify([...new Set(list.map((k) => JSON.stringify(k)))].map((k) => JSON.parse(k)));
+	const [suppressed, gone] = await Promise.all([
+		db.all<{ brand: string; address: string; reason: string }>(
+			sql`SELECT s.organization_id AS brand, s.address AS address, s.reason AS reason FROM json_each(${keys(people.map((p) => [p.brand, p.address]))}) AS k CROSS JOIN suppressions AS s WHERE s.organization_id = json_extract(k.value, '$[0]') AND s.address = json_extract(k.value, '$[1]')`,
+		),
+		db.all<{ brand: string; name: string; address: string }>(
+			sql`SELECT u.organization_id AS brand, u."group" AS name, u.address AS address FROM json_each(${keys(people.flatMap((p) => p.groups.map((g) => [p.brand, g, p.address])))}) AS k CROSS JOIN unsubscribes AS u WHERE u.organization_id = json_extract(k.value, '$[0]') AND u."group" = json_extract(k.value, '$[1]') AND u.address = json_extract(k.value, '$[2]')`,
+		),
+	]);
+	const why = new Map(suppressed.map((r) => [`${r.brand} ${r.address}`, r.reason]));
+	const left = new Set(gone.map((r) => `${r.brand} ${r.name} ${r.address}`));
+	for (const p of people) {
+		const reason = why.get(`${p.brand} ${p.address}`);
+		const group = p.groups.find((g) => left.has(`${p.brand} ${g} ${p.address}`));
+		if (!reason && !group) continue;
+		const dropped = out.get(p.id) ?? {};
+		dropped[p.address] = reason ? `suppressed (${reason})` : `unsubscribed (${group})`;
+		out.set(p.id, dropped);
+	}
+	return out;
+}
+
+/**
+ * Leaves those people out of a claimed email: the row to send to the rest, or null when nobody is
+ * left (it's recorded as suppressed, like one with nobody to send to from the start).
+ */
+export async function dropLeft(
+	row: EmailRow,
+	left: Record<string, string>,
+	now = Date.now(),
+): Promise<EmailRow | null> {
+	const e = schema.emails;
+	const next = { ...row, dropped: { ...row.dropped, ...left } };
+	const { to, cc, bcc } = recipientsOf(next);
+	const claimed = and(eq(e.id, row.id), eq(e.status, "sending"));
+	if (to.length || cc.length || bcc.length) {
+		await retrying(() => db.update(e).set({ dropped: next.dropped }).where(claimed));
+		return next;
+	}
+	const error = Object.entries(next.dropped)
+		.map(([a, r]) => `${a}: ${r}`)
+		.join("; ");
+	const [gone] = await retrying(() =>
+		db
+			.update(e)
+			.set({
+				status: "suppressed",
+				dropped: next.dropped,
+				error,
+				send_at: null,
+				locked_until: null,
+				last_event: "suppressed",
+				last_event_at: iso(now),
+			})
+			.where(claimed)
+			.returning({ id: e.id }),
+	);
+	if (gone) {
+		if (!row.broadcast_id) await replyNeverWent(row.id, now);
+		await countAndTell(row, "suppressed", { reason: error }, now);
+	}
+	return null;
+}
+
+/** If it was a conversation's reply, the conversation isn't answered by it. */
+export const replyNeverWent = (emailId: string, now: number) =>
+	import("./conversations")
+		.then((m) => m.replyFailed(emailId, now))
+		.catch((error) => console.error("send: reply failure not recorded", error));
+
+/** An email that never went, in the day's counters and to the webhooks (its row is saved: best effort). */
+async function countAndTell(
+	row: Pick<EmailRow, "id" | "organization_id" | "from">,
+	how: "suppressed" | "failed",
+	data: Record<string, unknown>,
+	now: number,
+) {
+	try {
+		await batch(bump(row.organization_id, dayOf(now), row.from, how));
+	} catch (error) {
+		console.error("send: not counted", row.id, error);
+	}
+	await tell(row.organization_id, `email.${how}`, row.id, data, now);
+}
+
+/** An event to the webhooks after the email's row is saved: it can't undo or fail the send. */
+const tell = (...a: Parameters<typeof emitEvent>) =>
+	emitEvent(...a).catch((error) => console.error("send: webhook event not queued", a[2], error));
 
 /** Evaluated in order after a single queued email is inserted, before the batch commits. */
 type QueueGuard = { rejectIf: SQL; error: Error };
@@ -578,13 +773,16 @@ async function replay(
 /** A value SES accepts as a tag (letters, numbers, _ and -). */
 const tagValue = (v: string) => v.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 256) || "_";
 
-/** Sends one recorded email through SES now; its SES message id. */
+/**
+ * Sends one recorded email now, through SES or the brand's other transport: its message id.
+ * `attempts` says whether an earlier try may have gone (the claim counts one a dead run left).
+ * `transport`: the brand's, when the caller has read it (null: SES).
+ */
 export async function deliver(
 	ctx: OrgContext,
 	row: typeof schema.emails.$inferSelect,
 	content: StoredContent,
-	/** `asking` runs right before the provider is asked: whatever fails earlier, nothing went. */
-	o: { gate?: (brandId: string) => Promise<void>; asking?: () => Promise<void> } = {},
+	o: { gate?: Gate; transport?: ActiveTransport | null } = {},
 ): Promise<string> {
 	const { to, cc, bcc } = recipientsOf(row);
 	// The one-click link is the first recipient's: send one email per address with a group.
@@ -612,6 +810,31 @@ export async function deliver(
 				base: trackingBase(domain),
 			}),
 		};
+	// Optional pluggable transport (Resend / Postmark starter fallback) when enabled for this brand.
+	const transport = o.transport === undefined ? await externalTransport(ctx.id) : o.transport;
+	assertSameAccount(row.error, transport);
+	if (transport) {
+		await o.gate?.(ctx.id, transport.pace);
+		const { updated_at } = transport.row;
+		return sendThrough(transport, {
+			id: row.id,
+			attempts: row.attempts,
+			from: row.from,
+			to,
+			cc,
+			bcc,
+			reply_to: row.reply_to ?? undefined,
+			subject: row.subject,
+			html: body.html,
+			text: body.text,
+			headers: body.headers,
+			attachments: body.attachments,
+			tags: row.tags ?? undefined,
+		}).catch((error) => {
+			if (error instanceof TransportError) error.settings = updated_at;
+			throw error;
+		});
+	}
 	const raw = buildMime({
 		from: row.from,
 		to,
@@ -621,30 +844,14 @@ export async function deliver(
 		html: body.html,
 		text: body.text,
 		headers: body.headers,
-		attachments: body.attachments,
+		attachments: body.attachments?.map((a) => ({
+			filename: a.filename,
+			content: a.content,
+			contentType: a.contentType,
+			contentId: a.contentId,
+		})),
 	});
-	await o.gate?.(ctx.id);
-	// Optional pluggable transport (Resend / Postmark starter fallback) when enabled for this brand.
-	const { sendViaExternalTransport } = await import("./transports");
-	const externalId = await sendViaExternalTransport(
-		ctx.id,
-		{
-			from: row.from,
-			to,
-			cc,
-			bcc,
-			reply_to: row.reply_to ?? undefined,
-			subject: row.subject,
-			// The same html, text, headers and attachments the MIME above has: a provider that takes
-			// the email takes all of it.
-			...body,
-		},
-		{ id: row.id, error: row.error, asking: o.asking },
-	);
-	if (externalId) return externalId;
-	const aws = await awsFor(ctx.id);
-	await o.asking?.();
-	const messageId = await sendRaw(aws, {
+	const message = {
 		raw: utf8Base64(raw),
 		from: encodeAddress(row.from),
 		to: to.map(bareAddress),
@@ -658,27 +865,73 @@ export async function deliver(
 			{ name: "mailroom_org", value: tagValue(ctx.id) },
 			...(row.tags ?? []).filter((t) => !t.name.startsWith("mailroom_")),
 		],
-	});
+	};
+	const account = await awsFor(ctx.id);
+	const gate = o.gate;
+	await gate?.(ctx.id);
+	// Too fast for SES: another turn at the rate, which everyone's sends now go slower at.
+	const messageId = await sendRaw(
+		account,
+		message,
+		gate && (() => gate(ctx.id, undefined, true)),
+	);
 	await credentialsWorked(ctx.id).catch((error) =>
 		console.error("send: credentials error not cleared", error),
 	);
 	return messageId;
 }
 
-/** After SES took an email. */
-export async function markSent(emailId: string, messageId: string, now = Date.now()) {
+/** What a sent email's row gets. Setting it twice changes nothing. */
+const sentSet = (now: number) => {
 	const e = schema.emails;
-	await db
-		.update(e)
-		.set({
-			message_id: messageId,
-			status: advanceStatus("sent") as unknown as EmailStatus,
-			sent_at: sql`COALESCE(${e.sent_at}, ${iso(now)})`,
-			last_event: sql`COALESCE(${e.last_event}, 'sent')`,
-			last_event_at: sql`COALESCE(${e.last_event_at}, ${iso(now)})`,
-			locked_until: null,
-		})
-		.where(eq(e.id, emailId));
+	return {
+		status: advanceStatus("sent") as unknown as EmailStatus,
+		sent_at: sql`COALESCE(${e.sent_at}, ${iso(now)})`,
+		last_event: sql`COALESCE(${e.last_event}, 'sent')`,
+		last_event_at: sql`COALESCE(${e.last_event_at}, ${iso(now)})`,
+		locked_until: null,
+	};
+};
+
+const countExternal = (emailId: string, messageId: string, now: number) =>
+	recordExternalSend(emailId, messageId, now).catch((error) =>
+		console.error("send: sent through another transport but not counted", emailId, error),
+	);
+
+/** After SES took an email. Setting it twice changes nothing, so a dropped connection retries. */
+export async function markSent(emailId: string, messageId: string | null, now = Date.now()) {
+	const e = schema.emails;
+	await retrying(() =>
+		db
+			.update(e)
+			.set({ ...(messageId ? { message_id: messageId } : {}), ...sentSet(now) })
+			.where(eq(e.id, emailId)),
+	);
+	if (messageId && isExternalId(messageId)) await countExternal(emailId, messageId, now);
+}
+
+/** The same for several emails, in one statement: all of them are recorded, or none. */
+export async function markSentMany(
+	sent: { id: string; messageId: string; at: number }[],
+): Promise<void> {
+	if (!sent.length) return;
+	const e = schema.emails;
+	const ids = JSON.stringify(Object.fromEntries(sent.map((s) => [s.id, s.messageId])));
+	await retrying(() =>
+		db
+			.update(e)
+			.set({
+				// emails.id written out: json_each has an id of its own.
+				message_id: sql`(SELECT value FROM json_each(${ids}) WHERE key = emails.id)`,
+				...sentSet(Math.max(...sent.map((s) => s.at))),
+			})
+			.where(sql`${e.id} IN (SELECT key FROM json_each(${ids}))`),
+	);
+	for (const part of chunk(
+		sent.filter((s) => isExternalId(s.messageId)),
+		5,
+	))
+		await Promise.all(part.map((s) => countExternal(s.id, s.messageId, s.at)));
 }
 
 /** Transient SES failures are retried by the Dispatcher this many times (backing off). */
@@ -688,77 +941,151 @@ export const retryDelayMs = (attempt: number) => Math.min(60 * 60_000, 30_000 * 
 /** How long emails wait for an account's keys to work again, and how often they try. */
 export const CREDENTIALS_WAIT_MS = 3 * 86_400_000;
 export const CREDENTIALS_RETRY_MS = 10 * 60_000;
+/** How long an email waits after SES said its account is over its rate, turn after turn. */
+const THROTTLED_RETRY_MS = 60_000;
 
-type EmailRow = typeof schema.emails.$inferSelect;
+/** Whether an email refused with this error is tried again later. */
+export const goesAgain = (error: unknown) => {
+	if (error instanceof NoAnswerError) return false;
+	if (error instanceof SesError) return error.transient || error.credentials;
+	return !(error instanceof TransportError) || error.kind !== "refused";
+};
 
-/** After SES refused an email: retry later (transient) or failed for good. */
+/**
+ * An immediate send is recorded without its attachments, and its retry goes from that record: they
+ * are added before it's queued. Too large to keep, it can't be retried whole, so the error comes
+ * back as final: better failed than sent without them.
+ */
+async function keepForRetry(p: Prepared, error: unknown): Promise<unknown> {
+	if (!p.files.length || !goesAgain(error)) return error;
+	const bytes = await gzipJson({ ...p.content, attachments: p.files });
+	if (bytes.byteLength > MAX_QUEUED_BYTES) {
+		const message = error instanceof Error ? error.message : String(error);
+		// This email fails, but the account's keys are what's wrong: the admins hear of it.
+		if (error instanceof SesError && error.credentials)
+			await credentialsRefused(p.row.organization_id, message).catch((x) =>
+				console.error("send: credentials error not kept", x),
+			);
+		return new SesError(
+			400,
+			"AttachmentsTooLarge",
+			`${message} (its attachments are too large to keep for a retry; send it again)`,
+		);
+	}
+	await retrying(() =>
+		db
+			.update(schema.emailBodies)
+			.set({ content: Buffer.from(bytes) })
+			.where(eq(schema.emailBodies.email_id, p.row.id as string)),
+	);
+	return error;
+}
+
+/**
+ * An email that may have gone: nobody claims it again. It's left as an interrupted send, which
+ * cron.ts fails unless SES's event says it went.
+ */
+export async function markUnknown(emailId: string, why: string | null = null) {
+	const e = schema.emails;
+	await retrying(() =>
+		db
+			.update(e)
+			.set({ error: why?.slice(0, 500) ?? null, send_at: null, locked_until: null })
+			.where(and(eq(e.id, emailId), eq(e.status, "sending"))),
+	);
+}
+
+/**
+ * After an email wasn't taken: retry later (transient), failed for good, or unknown (no answer, so
+ * it may have gone: it's left as an interrupted send, which cron.ts fails unless SES's event says
+ * it went, and never sent again).
+ */
 export async function markRefused(
-	row: Pick<EmailRow, "id" | "organization_id" | "attempts"> & Partial<EmailRow>,
+	row: Pick<EmailRow, "id" | "organization_id" | "attempts"> &
+		Partial<Pick<EmailRow, "created_at" | "error">>,
 	error: unknown,
 	now = Date.now(),
-): Promise<"retry" | "failed"> {
+): Promise<"retry" | "failed" | "unknown"> {
 	const e = schema.emails;
-	const transient = !(error instanceof SesError) || error.transient;
-	const message = (await import("./transports")).refusal(row.error, error);
-	// The account's keys don't work: the email waits (attempts untouched) until they do, up to
-	// CREDENTIALS_WAIT_MS, and the admins hear of it once (aws-health.ts).
+	const transient = goesAgain(error) && !(error instanceof SesError && !error.transient);
+	const message = refusal(row.error, error, now);
+	if (error instanceof NoAnswerError) {
+		await markUnknown(row.id, error.message);
+		return "unknown";
+	}
+	const credentials = error instanceof SesError && error.credentials;
+	// The account's rate or its day's quota, never the email's fault: it waits, however often.
+	const throttled = error instanceof SesError && error.throttled ? error : null;
+	// Resend's or Postmark's account (its key, quota or rate). Only when no earlier try may have
+	// gone: Resend forgets those after a day, so an email that has some gives up within the hour.
+	const account =
+		error instanceof TransportError && error.kind === "account" && !row.attempts ? error : null;
+	// The account's keys don't work (or its quota is spent): the email waits, attempts untouched,
+	// until they do, up to CREDENTIALS_WAIT_MS. Admins hear of SES's once (aws-health.ts); the
+	// transport's settings card shows the others'.
 	if (
-		error instanceof SesError &&
-		error.credentials &&
+		(credentials || account || throttled) &&
 		now - Date.parse(row.created_at ?? iso(now)) < CREDENTIALS_WAIT_MS
 	) {
-		await credentialsRefused(row.organization_id, message, now).catch((x) =>
-			console.error("send: credentials error not kept", x),
+		if (credentials)
+			await credentialsRefused(row.organization_id, message, now).catch((x) =>
+				console.error("send: credentials error not kept", x),
+			);
+		await retrying(() =>
+			db
+				.update(e)
+				.set({
+					status: "queued",
+					error: message.slice(0, 500),
+					send_at: iso(
+						now +
+							(throttled && !throttled.quota
+								? THROTTLED_RETRY_MS
+								: (account?.retryAfterMs ?? CREDENTIALS_RETRY_MS)),
+					),
+					locked_until: null,
+				})
+				// Only from sending: a run that took it over meanwhile (and sent it) keeps its word.
+				.where(and(eq(e.id, row.id), eq(e.status, "sending"))),
 		);
-		await db
-			.update(e)
-			.set({
-				status: "queued",
-				error: message.slice(0, 500),
-				send_at: iso(now + CREDENTIALS_RETRY_MS),
-				locked_until: null,
-			})
-			// Only from sending: a run that took it over meanwhile (and sent it) keeps its word.
-			.where(and(eq(e.id, row.id), eq(e.status, "sending")));
 		return "retry";
 	}
 	const attempts = row.attempts + 1;
 	if (transient && attempts < MAX_ATTEMPTS) {
-		await db
-			.update(e)
-			.set({
-				status: "queued",
-				attempts,
-				error: message.slice(0, 500),
-				send_at: iso(now + retryDelayMs(attempts)),
-				locked_until: null,
-			})
-			.where(and(eq(e.id, row.id), eq(e.status, "sending")));
+		await retrying(() =>
+			db
+				.update(e)
+				.set({
+					status: "queued",
+					attempts,
+					error: message.slice(0, 500),
+					send_at: iso(now + retryDelayMs(attempts)),
+					locked_until: null,
+				})
+				.where(and(eq(e.id, row.id), eq(e.status, "sending"))),
+		);
 		return "retry";
 	}
-	const [failed] = await db
-		.update(e)
-		.set({
-			status: "failed",
-			attempts,
-			error: message.slice(0, 500),
-			locked_until: null,
-			send_at: null,
-			last_event: "failed",
-			last_event_at: iso(now),
-		})
-		.where(and(eq(e.id, row.id), eq(e.status, "sending")))
-		.returning({ from: e.from });
+	const [failed] = await retrying(() =>
+		db
+			.update(e)
+			.set({
+				status: "failed",
+				attempts,
+				error: message.slice(0, 500),
+				locked_until: null,
+				send_at: null,
+				last_event: "failed",
+				last_event_at: iso(now),
+			})
+			.where(and(eq(e.id, row.id), eq(e.status, "sending")))
+			.returning({ from: e.from }),
+	);
 	if (!failed) return "failed";
-	await batch(bump(row.organization_id, dayOf(now), failed.from, "failed"));
-	// A conversation's reply that never went: the conversation isn't answered by it.
-	await import("./conversations")
-		.then((m) => m.replyFailed(row.id, now))
-		.catch((error) => console.error("send: reply failure not recorded", error));
-	await emitEvent(
-		row.organization_id,
-		"email.failed",
-		row.id,
+	await replyNeverWent(row.id, now);
+	await countAndTell(
+		{ ...row, from: failed.from },
+		"failed",
 		{ failed: { reason: message } },
 		now,
 	);
@@ -793,18 +1120,21 @@ export async function brandForSend(organizationId: string, inputs: Parsed[]): Pr
 				return parts.slice(0, -1).map((_, n) => parts.slice(n).join("."));
 			}),
 		),
-	].slice(0, 90);
-	const rows = names.length
-		? await db
+	];
+	const rows: { name: string; brand: string }[] = [];
+	for (const part of chunk(names)) {
+		rows.push(
+			...(await db
 				.select({ name: schema.domains.name, brand: schema.domains.organization_id })
 				.from(schema.domains)
 				.where(
 					and(
 						inScope(schema.domains.organization_id, { org: organizationId }),
-						inArray(schema.domains.name, names),
+						inArray(schema.domains.name, part),
 					),
-				)
-		: [];
+				)),
+		);
+	}
 	const found = new Set<string>();
 	for (const input of inputs) {
 		const host = bareAddress(input.from).split("@")[1]?.toLowerCase() ?? "";
@@ -846,6 +1176,8 @@ export async function createEmails(
 		const first = await replay(organizationId, o.idempotencyKey, hash, inputs.length, now);
 		if (first) return first;
 	}
+	for (const topic of new Set(inputs.map(topicIn)))
+		if (topic) await (await import("./contacts")).topicOf(organizationId, topic);
 	const prepared: Prepared[] = [];
 	for (const [i, input] of inputs.entries()) {
 		const p = await prepare(ctx, input, { ...o, now, queue: o.queue || inputs.length > 1 });
@@ -885,21 +1217,14 @@ export async function createEmails(
 	for (const p of prepared) {
 		const row = p.row as typeof schema.emails.$inferSelect;
 		if (row.status === "suppressed" || row.status === "failed") {
-			await batch(bump(row.organization_id, dayOf(now), row.from, row.status));
-			await emitEvent(
-				organizationId,
-				row.status === "suppressed" ? "email.suppressed" : "email.failed",
-				row.id,
-				{ reason: row.error },
-				now,
-			);
+			await countAndTell(row, row.status, { reason: row.error }, now);
 			results.push(resultOf(row));
 			continue;
 		}
 		if (row.status !== "sending") {
 			queued = true;
 			if (row.status === "scheduled")
-				await emitEvent(organizationId, "email.scheduled", row.id, {}, now);
+				await tell(organizationId, "email.scheduled", row.id, {}, now);
 			results.push({ id: row.id, status: row.status });
 			continue;
 		}
@@ -910,25 +1235,24 @@ export async function createEmails(
 				{ ...p.content, attachments: p.files },
 				o,
 			);
-			// It's gone, whatever the database says: the Dispatcher records what couldn't be.
-			await retrying(() => markSent(row.id, messageId)).catch(async (error) => {
-				console.error("send: sent, but not recorded yet", row.id, error);
+			// It went, whatever the database says next: never back to the queue. The Dispatcher
+			// records what couldn't be.
+			await markSent(row.id, messageId, Date.now()).catch(async (error) => {
+				console.error("send: sent but not recorded", row.id, messageId, error);
 				await (await import("./dispatcher")).noteSent(row.id, messageId);
 			});
 			results.push({ id: row.id, status: "sent" });
 		} catch (refused) {
-			// It may have gone: the Dispatcher fails it unless SES's event says it did.
-			if (refused instanceof NoAnswerError) {
-				await (await import("./dispatcher")).noteSent(row.id, "");
-				results.push({ id: row.id, status: "sending" });
-				continue;
-			}
-			// The record of an immediate send has no attachments: kept now, for the retry (or, too
-			// large to keep, the refusal is final).
-			const { keepForRetry } = await import("./dispatcher");
 			const error = await keepForRetry(p, refused);
-			const outcome = await markRefused({ ...row, attempts: 0 }, error, now);
-			if (outcome === "retry") {
+			const outcome = await markRefused(
+				{ id: row.id, organization_id: organizationId, attempts: 0 },
+				error,
+				now,
+			);
+			if (outcome === "unknown") {
+				console.error("send: no answer, it may have gone", row.id, error);
+				results.push({ id: row.id, status: "sending" });
+			} else if (outcome === "retry") {
 				// Transient SES blip (timeout, 5xx, throttling): queued for Dispatcher retry, not a Sentry error.
 				console.warn("send: SES transient refusal, queued for retry", row.id, error);
 				queued = true;
@@ -978,6 +1302,41 @@ export async function storedContent(emailId: string) {
 		content: await gunzipJson<StoredContent>(row.content as unknown as ArrayBuffer),
 		attachments: row.attachments ?? [],
 	};
+}
+
+/** An email's kept inline images as data: URLs by cid, for the dashboard's preview. */
+export async function inlineImagesOf(
+	organizationId: string,
+	attachments: AttachmentInfo[],
+): Promise<Record<string, string>> {
+	const wanted = attachments.filter((a) => a.content_id && a.image);
+	if (!wanted.length) return {};
+	const hashes = [...new Set(wanted.map((a) => a.image as string))];
+	const rows = [];
+	for (const part of chunk(hashes)) {
+		const found = await db
+			.select()
+			.from(schema.inlineImages)
+			.where(
+				and(
+					eq(schema.inlineImages.organization_id, organizationId),
+					inArray(schema.inlineImages.hash, part),
+				),
+			);
+		rows.push(...found);
+	}
+	const byHash = new Map(
+		rows.map((r) => [
+			r.hash,
+			`data:${r.content_type};base64,${Buffer.from(r.bytes as unknown as ArrayBuffer).toString("base64")}`,
+		]),
+	);
+	const out: Record<string, string> = {};
+	for (const a of wanted) {
+		const url = byHash.get(a.image as string);
+		if (url) out[(a.content_id as string).replace(/^<|>$/g, "")] = url;
+	}
+	return out;
 }
 
 /** The stored content of several emails in one query (the Dispatcher's run). */

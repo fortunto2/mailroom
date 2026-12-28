@@ -5,7 +5,8 @@ import { auth } from "@/server/auth";
 import { db, schema } from "@/server/db";
 import { applySesEvent } from "@/server/events";
 import { forgetOrg } from "@/server/org";
-import { emailEach, sendSystemEmail } from "@/server/system-email";
+import { isPrintedEmail } from "@/server/sentry";
+import { emailEach, sendSystemEmail, systemEmailGoesTo } from "@/server/system-email";
 import { saveBrandTransport } from "@/server/transports";
 import { fakeOutside, seedOrg, uid } from "./helpers";
 
@@ -221,5 +222,28 @@ describe("sign-in emails", () => {
 			vi.unstubAllEnvs();
 			for (const x of spies) x.mockRestore();
 		}
+	});
+});
+
+describe("where codes go, as the sign-in page says", () => {
+	it("is the logs until there's a sender, whoever asks", () => {
+		expect(systemEmailGoesTo()).toBe("logs");
+		vars.SYSTEM_FROM_SES = "Mailroom <no-reply@acme.test>";
+		expect(systemEmailGoesTo()).toBe("inbox");
+		vars.SYSTEM_FROM_SES = "";
+		vars.SYSTEM_EMAIL = { send: async () => ({ messageId: "cf-1" }) };
+		// The binding is always there; without an address to send from it can't.
+		expect(systemEmailGoesTo()).toBe("logs");
+		vars.SYSTEM_FROM = "no-reply@acme.test";
+		expect(systemEmailGoesTo()).toBe("inbox");
+	});
+
+	it("prints a code only to the logs: Sentry never keeps that line", async () => {
+		const printed = vi.spyOn(console, "log").mockImplementation(() => {});
+		await sendSystemEmail(message);
+		const line = String(printed.mock.calls[0]?.[0]);
+		expect(line).toContain("123456");
+		expect(isPrintedEmail(line)).toBe(true);
+		expect(isPrintedEmail("system-email: something else")).toBe(false);
 	});
 });

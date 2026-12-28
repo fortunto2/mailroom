@@ -3,10 +3,13 @@ import { z } from "zod";
 import { type EmailDoc, hasBlockConditions, parseDoc, renderEmail } from "../lib/email-doc";
 import { contactKeyMixups, fill, fillOnly, htmlToText } from "../lib/template-fill";
 import { bareAddress } from "./aws/mime";
+import { htmlFor, personAt } from "./block-conditions";
 import { db, schema } from "./db";
 import type { TemplateContent, TemplateVariable } from "./db/schema";
+import { conflictOf, sameOr } from "./edit-conflicts";
 import { ApiError, notFound, validation } from "./errors";
 import { publicUrl } from "./public-host";
+import type { parseSend } from "./send";
 import { iso } from "./time";
 import { PLACEHOLDERS } from "./unsubscribes";
 
@@ -86,6 +89,13 @@ export const templateInput = z.object({
 	variables: z.array(variable).max(MAX_VARIABLES).optional(),
 	/** Blocks from the visual editor (src/lib/email-doc.ts): html is made from them. */
 	design: z.unknown().nullish(),
+	if_updated_at: z
+		.string()
+		.max(40)
+		.nullish()
+		.describe(
+			"The `updated_at` you last read: if someone changed it since, it's refused with 409 `edit_conflict`.",
+		),
 });
 type Input = z.input<typeof templateInput>;
 
@@ -174,29 +184,6 @@ export function designFilled(design: EmailDoc, values: Record<string, unknown>) 
 	}
 }
 
-/**
- * A broadcast's HTML for one address, before its values are filled in: with conditional blocks,
- * only those its contact should see (none of a segment's, for an address that isn't a contact).
- */
-export async function htmlFor(
-	x: { design: EmailDoc | null; html: string; subject: string; organization_id: string },
-	address: string,
-	values: Record<string, string | number | null | undefined>,
-) {
-	if (!x.design || !hasBlockConditions(x.design)) return x.html;
-	const { contacts: c, contactSegments: cs, segments: s } = schema;
-	const segments = await db
-		.select({ id: s.id, name: s.name })
-		.from(cs)
-		.innerJoin(c, eq(c.id, cs.contact_id))
-		.innerJoin(s, eq(s.id, cs.segment_id))
-		.where(and(eq(c.organization_id, x.organization_id), eq(c.email, address)));
-	return renderEmail(x.design, {
-		title: x.subject,
-		context: { values, segments: segments.flatMap((r) => [r.id, r.name]) },
-	});
-}
-
 /** A template by id or alias, of the organization. */
 export async function getTemplate(organizationId: string, ref: string): Promise<TemplateRow> {
 	const r = ref.trim();
@@ -271,28 +258,47 @@ export async function updateTemplate(
 		{ ...v, name: v.name ?? t.name, html: v.html ?? t.draft.html },
 		t.draft,
 	);
+	const set = {
+		name: v.name ?? t.name,
+		alias: v.alias === undefined ? t.alias : (v.alias ?? null),
+		draft,
+	};
+	const base = v.if_updated_at;
 	const [row] = await db
 		.update(tt)
-		.set({
-			name: v.name ?? t.name,
-			alias: v.alias === undefined ? t.alias : (v.alias ?? null),
-			draft,
-			updated_at: iso(o.now),
-		})
-		.where(eq(tt.id, t.id))
+		.set({ ...set, updated_at: iso(o.now) })
+		.where(and(eq(tt.id, t.id), base ? eq(tt.updated_at, base) : undefined))
 		.returning();
-	return row as TemplateRow;
+	if (!row)
+		return sameOr(
+			organizationId,
+			{ type: "template", id: t.id },
+			await getTemplate(organizationId, t.id),
+			set,
+		);
+	return row;
 }
 
-/** What the draft says becomes what sends use. */
-export async function publishTemplate(organizationId: string, ref: string, now = Date.now()) {
+/**
+ * What the draft says becomes what sends use. With `seen` (its updated_at), only the draft as it
+ * was then: someone else's save in between isn't published by a person who never saw it.
+ */
+export async function publishTemplate(
+	organizationId: string,
+	ref: string,
+	now = Date.now(),
+	seen?: string,
+) {
 	const t = await getTemplate(organizationId, ref);
+	const conflict = () => conflictOf(organizationId, { type: "template", id: t.id }, t.updated_at);
+	if (seen && t.updated_at !== seen) throw await conflict();
 	const [row] = await db
 		.update(tt)
 		.set({ published: t.draft, published_at: iso(now), updated_at: iso(now) })
-		.where(eq(tt.id, t.id))
+		.where(and(eq(tt.id, t.id), seen ? eq(tt.updated_at, seen) : undefined))
 		.returning();
-	return row as TemplateRow;
+	if (!row) throw await conflict();
+	return row;
 }
 
 /** A copy, as a draft («Name (copy)», no alias). */
@@ -379,8 +385,10 @@ export function variableValues(
 export function renderContent(
 	c: Pick<TemplateContent, "subject" | "html" | "text">,
 	values: Record<string, string | number | null | undefined>,
+	/** The values as the HTML gets them (a contact's, escaped). */
+	inHtml = values,
 ) {
-	const html = fill(c.html, values);
+	const html = fill(c.html, inHtml);
 	return {
 		subject: c.subject === null ? null : fill(c.subject, values),
 		html,
@@ -398,11 +406,23 @@ export const templateRef = z.object({
  * A send that names a template becomes a plain one: the published template's content with the
  * variables in, its From, subject and Reply-To unless the send has its own. Anything else goes
  * through as it is. `template_id` tells which template it was.
+ *
+ * A template with conditional blocks shows each send the blocks its one recipient should see: the
+ * brand's contact with that address, if there is one, with the variables given on top. That
+ * contact's values also fill the placeholders, so a block shown because a name is set has the name.
+ * Several `to` addresses share one message, so no contact decides for them; without a contact only
+ * the variables count (see src/server/block-conditions.ts).
  */
 export async function applyTemplate(
 	organizationId: string,
 	raw: unknown,
 	where = "",
+	o: {
+		/** The brand the request acts on (else the From's). */
+		brand?: string | null;
+		/** Fill it in as this address's contact, conditional blocks or not (a test send). */
+		as?: string;
+	} = {},
 ): Promise<unknown> {
 	if (!raw || typeof raw !== "object" || !("template" in raw)) return raw;
 	const { template, ...send } = raw as Record<string, unknown> & { template: unknown };
@@ -424,16 +444,31 @@ export async function applyTemplate(
 	// The reserved names, for sends that aren't to a contact: the first recipient's address, and
 	// no name (so {{{FIRST_NAME|there}}} reads "there").
 	const to = Array.isArray(send.to) ? send.to[0] : send.to;
-	const r = renderContent(p, {
+	const from = (send.from as string | undefined) ?? p.from;
+	const alone = !Array.isArray(send.to) || send.to.length === 1;
+	const address =
+		o.as ?? (alone && typeof to === "string" && hasBlockConditions(p.design) ? to : null);
+	const person =
+		address && typeof from === "string" && from
+			? await personAt(await brandOf(organizationId, send, from, o), address)
+			: null;
+	const base = {
 		FIRST_NAME: "",
 		LAST_NAME: "",
 		EMAIL: typeof to === "string" ? bareAddress(to) : "",
-		// Survey answers from a send to no contact are a visitor's.
-		SURVEY_URL: `${publicUrl()}/s/web`,
-		...values,
+		...person?.values,
+		// Survey answers from a send to no contact are a visitor's (a test's, the contact's own).
+		SURVEY_URL: (o.as && person?.values.SURVEY_URL) || `${publicUrl()}/s/web`,
+	};
+	const all = { ...base, ...values };
+	const html = await htmlFor(p, {
+		values: all,
+		contact: person?.contact,
+		title: (send.subject as string | undefined) ?? p.subject,
 	});
+	// The contact's own values are escaped for the HTML; variables go in as given.
+	const r = renderContent({ ...p, html }, all, { ...escaped(base), ...values });
 	const subject = (send.subject as string | undefined) ?? r.subject;
-	const from = (send.from as string | undefined) ?? p.from;
 	if (!from) throw validation(`${where}from is required (the template has no default From)`);
 	if (subject === null || subject === undefined)
 		throw validation(`${where}subject is required (the template has no default subject)`);
@@ -441,7 +476,11 @@ export async function applyTemplate(
 	// send names one.
 	const wantsLink = PLACEHOLDERS.some((ph) => r.html.includes(ph) || r.text?.includes(ph));
 	const group =
-		wantsLink && send.unsubscribe_group === undefined && send.unsubscribeGroup === undefined
+		wantsLink &&
+		send.unsubscribe_group === undefined &&
+		send.unsubscribeGroup === undefined &&
+		// A topic's emails already carry its own unsubscribe link.
+		!(send.topic_id ?? send.topicId)
 			? { unsubscribe_group: `template:${t.alias ?? t.id}` }
 			: {};
 	return {
@@ -457,5 +496,27 @@ export async function applyTemplate(
 		template_id: t.id,
 	};
 }
+
+/** The brand whose contacts a template send looks in: the request's, else as the send resolves it. */
+async function brandOf(
+	organizationId: string,
+	send: Record<string, unknown>,
+	from: string,
+	o: { brand?: string | null },
+) {
+	if (o.brand) return o.brand;
+	const { brandForSend } = await import("./send");
+	const brand =
+		typeof send.brand === "string" && send.brand.trim() ? send.brand.trim() : undefined;
+	return brandForSend(organizationId, [{ from, brand } as ReturnType<typeof parseSend>]);
+}
+
+const escaped = <T extends Record<string, string | number>>(values: T) =>
+	Object.fromEntries(
+		Object.entries(values).map(([k, v]) => [
+			k,
+			typeof v === "string" ? v.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`) : v,
+		]),
+	);
 
 export { fill, htmlToText } from "../lib/template-fill";

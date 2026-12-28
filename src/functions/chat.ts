@@ -2,6 +2,7 @@ import { createServerFn } from "@tanstack/react-start";
 import { eq } from "drizzle-orm";
 import { z } from "zod";
 import { viewScope } from "@/server/brands";
+import { isExternalChannel } from "@/server/chat-delivery";
 import { conversationFor } from "@/server/conversations";
 import { db, schema } from "@/server/db";
 import { inboxFor, inboxView, logInbox, personOf } from "@/server/inboxes";
@@ -210,11 +211,19 @@ export const sendChatFileFn = createServerFn({ method: "POST" })
 			const actor = await personOf(context);
 			const { c: x } = await conversationFor(actor, data.conversation);
 			const chat = await import("@/server/chat");
+			if (isExternalChannel(x.channel))
+				throw (await import("@/server/omnichannel")).filesRefused(x.channel);
 			if (x.channel !== "chat")
 				throw new Response("Files go in website chats only", { status: 422 });
 			const m = /^data:([^;,]+)(?:;[^,]*)?;base64,(.*)$/s.exec(data.data);
 			if (!m) throw new Response("file: not a data URL", { status: 422 });
-			const bytes = Uint8Array.from(atob(m[2] ?? ""), (ch) => ch.charCodeAt(0));
+			let decoded: string;
+			try {
+				decoded = atob(m[2] ?? "");
+			} catch {
+				throw new Response("file: invalid base64 data", { status: 422 });
+			}
+			const bytes = Uint8Array.from(decoded, (ch) => ch.charCodeAt(0));
 			const a = await chat.storeChatFile(x, {
 				filename: data.filename,
 				content_type: m[1] ?? "",
@@ -230,6 +239,17 @@ export const sendChatFileFn = createServerFn({ method: "POST" })
 		}),
 	);
 
+/** A reply WhatsApp or Telegram didn't deliver: sent again, as the same line. */
+export const retryChatDeliveryFn = createServerFn({ method: "POST" })
+	.middleware([can("inbox:reply")])
+	.validator(z.object({ conversation: z.string(), line: z.string() }))
+	.handler(({ data, context }) =>
+		call(async () => {
+			const { retryDelivery } = await import("@/server/omnichannel");
+			return retryDelivery(await personOf(context), data.conversation, data.line);
+		}),
+	);
+
 /** Deletes a conversation now, with its files (instead of waiting for its retention). */
 export const deleteConversationNowFn = createServerFn({ method: "POST" })
 	.middleware([can("inbox:reply")])
@@ -239,5 +259,16 @@ export const deleteConversationNowFn = createServerFn({ method: "POST" })
 			const { deleteConversationNow } = await import("@/server/chat");
 			await deleteConversationNow(await personOf(context), data.id);
 			return { ok: true };
+		}),
+	);
+
+/** A chat's lines from one a search found on, when it's before those shown. */
+export const chatLinesFromFn = createServerFn({ method: "GET" })
+	.middleware([orgMiddleware])
+	.validator(z.object({ conversation: z.string(), line: z.string() }))
+	.handler(({ data, context }) =>
+		call(async () => {
+			const { chatFrom } = await import("@/server/conversations");
+			return chatFrom(await personOf(context), data.conversation, data.line);
 		}),
 	);

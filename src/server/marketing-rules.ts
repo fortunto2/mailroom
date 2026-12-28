@@ -1,5 +1,6 @@
 import { eq, type SQL, sql } from "drizzle-orm";
 import { db, schema } from "./db";
+import { retrying } from "./db/retry";
 import { validation } from "./errors";
 import { iso } from "./time";
 
@@ -11,7 +12,8 @@ import { iso } from "./time";
  *   that's behind them. Support first, marketing after.
  *
  *   Frequency cap: at most N broadcasts per person in D days. Automation emails count toward it
- *   but always go (a welcome or a receipt-like follow-up shouldn't wait).
+ *   (someone at the cap from them sits the next broadcast out) but always go themselves (a
+ *   welcome or a receipt-like follow-up shouldn't wait).
  *
  * Neither ever touches transactional email (the API, SMTP, replies): only broadcasts and
  * automations' email steps look here.
@@ -59,6 +61,8 @@ export async function setMarketingRules(
 		if (!Number.isInteger(v.cap.days) || v.cap.days < 1 || v.cap.days > 90)
 			throw validation("The cap's window is 1 to 90 days");
 	}
+	const { orgOf } = await import("./brands");
+	const id = await orgOf(organizationId);
 	const set = {
 		...(v.quiet_mode !== undefined ? { quiet_mode: v.quiet_mode } : {}),
 		...(v.cap !== undefined
@@ -66,11 +70,13 @@ export async function setMarketingRules(
 			: {}),
 		updated_at: iso(now),
 	};
-	await db
-		.insert(schema.organizationSettings)
-		.values({ organization_id: organizationId, ...set })
-		.onConflictDoUpdate({ target: schema.organizationSettings.organization_id, set });
-	return marketingRules(organizationId);
+	await retrying(() =>
+		db
+			.insert(schema.organizationSettings)
+			.values({ organization_id: id, ...set })
+			.onConflictDoUpdate({ target: schema.organizationSettings.organization_id, set }),
+	);
+	return marketingRules(id);
 }
 
 /** The conversation that keeps an address quiet, as SQL on its brand and address. */
@@ -79,9 +85,10 @@ function quietWhere(brand: string, address: SQL | string, now: number) {
 	return sql`SELECT 1 FROM conversations AS qc WHERE qc.organization_id = ${brand} AND qc.contact_address = ${address} AND ((qc.status <> 'resolved' AND qc.priority = 'urgent') OR (qc.csat_rating IS NOT NULL AND qc.csat_rating <= ${QUIET_RATING} AND qc.csat_at > ${since}))`;
 }
 
+/** The promotional emails someone got in the window: broadcasts and automations' alike. */
 function capCount(brand: string, address: SQL | string, days: number, now: number) {
 	const since = iso(now - days * 86_400_000);
-	return sql`(SELECT count(*) FROM emails AS fc WHERE fc.organization_id = ${brand} AND fc.recipient = ${address} AND fc.source = 'broadcast' AND fc.created_at > ${since} AND fc.status NOT IN ('canceled', 'failed', 'suppressed'))`;
+	return sql`(SELECT count(*) FROM emails AS fc WHERE fc.organization_id = ${brand} AND fc.recipient = ${address} AND fc.source IN ('broadcast', 'automation') AND fc.created_at > ${since} AND fc.status NOT IN ('canceled', 'failed', 'suppressed'))`;
 }
 
 /** Days between broadcasts for a contact's own pace (the preferences page). */

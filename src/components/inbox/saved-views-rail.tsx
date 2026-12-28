@@ -19,6 +19,8 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Spinner } from "@/components/ui/spinner";
 import { deleteInboxViewFn, listInboxViewsFn, saveInboxViewFn } from "@/functions/inbox-power";
 import { errorMessage } from "@/lib/errors";
+import { useMe } from "@/lib/me";
+import { allows } from "@/lib/permissions";
 import type { InboxViewFilters } from "@/server/db/schema";
 
 type SavedView = Awaited<ReturnType<typeof listInboxViewsFn>>[number];
@@ -34,6 +36,7 @@ export function SavedViewsSection({
 }) {
 	const [views, setViews] = useState<SavedView[]>([]);
 	const [saving, setSaving] = useState(false);
+	const [deleting, setDeleting] = useState<string | null>(null);
 
 	const load = useCallback(async () => {
 		try {
@@ -81,18 +84,27 @@ export function SavedViewsSection({
 					<button
 						type="button"
 						aria-label={`Delete view ${v.name}`}
+						disabled={deleting !== null}
 						onClick={async () => {
+							if (deleting !== null) return;
+							setDeleting(v.id);
 							try {
 								await deleteInboxViewFn({ data: { id: v.id } });
 								toast.success("View removed");
 								await load();
 							} catch (error) {
 								toast.error(await errorMessage(error));
+							} finally {
+								setDeleting(null);
 							}
 						}}
-						className="mr-1 shrink-0 rounded p-1 text-muted-foreground opacity-70 hover:text-destructive focus-visible:opacity-100 sm:opacity-0 sm:group-hover:opacity-100 pointer-coarse:opacity-70"
+						className="mr-1 shrink-0 rounded p-1 text-muted-foreground opacity-70 hover:text-destructive focus-visible:opacity-100 sm:opacity-0 sm:group-hover:opacity-100 pointer-coarse:opacity-70 disabled:opacity-40"
 					>
-						<Trash2 className="size-3" />
+						{deleting === v.id ? (
+							<Spinner className="size-3" />
+						) : (
+							<Trash2 className="size-3" />
+						)}
 					</button>
 				</div>
 			))}
@@ -120,7 +132,9 @@ function SaveViewDialog({
 	onSaved: () => Promise<void>;
 }) {
 	const [name, setName] = useState("");
-	const [shared, setShared] = useState(true);
+	const access = useMe().active?.access;
+	const canShare = allows(access, "inbox:reply") || allows(access, "inbox:rules");
+	const [shared, setShared] = useState(canShare);
 	const [busy, setBusy] = useState(false);
 	const summary = [
 		filters.view && filters.view !== "open" ? `queue:${filters.view}` : null,

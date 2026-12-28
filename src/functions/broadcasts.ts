@@ -6,6 +6,7 @@ import { brandIn, viewScope } from "@/server/brands";
 import { broadcastReport } from "@/server/broadcast-report";
 import {
 	audienceSize,
+	broadcastProgress,
 	broadcastStats,
 	broadcastView,
 	cancelBroadcast,
@@ -39,7 +40,7 @@ import { brandLooks, logoBackgrounds } from "@/server/signup-forms";
 import { listTemplates, templateView } from "@/server/templates";
 import { sendBroadcastTest } from "@/server/test-sends";
 import { recordVersion, snapshotOf } from "@/server/versions";
-import { call } from "./call";
+import { call, saving } from "./call";
 
 /** The Broadcasts pages. */
 
@@ -120,6 +121,8 @@ export const getBroadcastFn = createServerFn({ method: "GET" })
 			]);
 			return {
 				broadcast: broadcastView(x),
+				/** What's left to send and how fast it's going, while there is any. */
+				progress: stats.queued ? await broadcastProgress(x.id) : null,
 				/** Every broadcast here needs approval before it goes. */
 				needs_approval: needsApproval,
 				/** Whether its approval still holds for what it says now. */
@@ -148,10 +151,18 @@ export const getBroadcastFn = createServerFn({ method: "GET" })
 							const r = await m.broadcastReplies(x.id);
 							return {
 								count: r.count,
-								latest: r.latest.map((l) => ({
-									...l,
-									from: context.masked ? maskDigits(l.from) : l.from,
-								})),
+								latest: r.latest.map((l) =>
+									context.masked
+										? {
+												...l,
+												from: maskDigits(l.from),
+												subject: maskDigits(l.subject),
+												snippet: l.snippet
+													? maskDigits(l.snippet)
+													: l.snippet,
+											}
+										: l,
+								),
 							};
 						})
 					: { count: 0, latest: [] },
@@ -285,15 +296,22 @@ async function ownBroadcast(organizationId: string, id: string) {
 
 export const saveBroadcastFn = createServerFn({ method: "POST" })
 	.middleware([can("broadcasts:edit")])
-	.validator(z.object({ id: z.string(), fields }))
+	.validator(
+		z.object({
+			id: z.string(),
+			fields,
+			/** The updated_at of the version it was edited from. */
+			seen: z.string().optional(),
+		}),
+	)
 	.handler(({ data, context }) =>
-		call(async () => {
+		saving(context.userId, async () => {
 			const x = await ownBroadcast(context.organizationId, data.id);
 			const row = await updateBroadcast(
 				context.organizationId,
 				x.organization_id,
 				x.id,
-				fromForm(data.fields),
+				{ ...fromForm(data.fields), if_updated_at: data.seen },
 				Date.now(),
 				context.userId,
 			);
@@ -321,8 +339,19 @@ export const applyTemplateFn = createServerFn({ method: "POST" })
 	.handler(({ data, context }) =>
 		call(async () => {
 			const x = await ownBroadcast(context.organizationId, data.id);
-			await updateBroadcast(context.organizationId, x.organization_id, x.id, {
-				template: { id: data.template },
+			const row = await updateBroadcast(
+				context.organizationId,
+				x.organization_id,
+				x.id,
+				{ template: { id: data.template } },
+				Date.now(),
+				context.userId,
+			);
+			await logActivity({
+				organizationId: context.organizationId,
+				userId: context.userId,
+				action: "broadcast.edited",
+				subject: { type: "broadcast", id: row.id, name: row.name || row.subject },
 			});
 			return { ok: true };
 		}),
@@ -360,7 +389,11 @@ export const sendBroadcastFn = createServerFn({ method: "POST" })
 				detail: row.scheduled_at ? { at: row.scheduled_at } : undefined,
 			});
 			// Now: the first contacts are queued before the page comes back.
-			if (!data.at && !data.local_time) await runBroadcasts(Date.now(), row.id);
+			// Best effort (Checklist #6): the send is already saved and the cron picks it up.
+			if (!data.at && !data.local_time)
+				await runBroadcasts(Date.now(), row.id).catch((error) => {
+					console.error("broadcasts: initial run failed after send", error);
+				});
 			return { status: row.status };
 		}),
 	);
@@ -372,7 +405,10 @@ export const resendBroadcastFn = createServerFn({ method: "POST" })
 	.handler(({ data, context }) =>
 		call(async () => {
 			const x = await ownBroadcast(context.organizationId, data.id);
-			const row = await resendBroadcast(x.organization_id, x.id, { subject: data.subject });
+			const row = await resendBroadcast(x.organization_id, x.id, {
+				subject: data.subject,
+				by: context.userId,
+			});
 			await logActivity({
 				organizationId: context.organizationId,
 				userId: context.userId,
@@ -452,7 +488,7 @@ export const sendBroadcastTestFn = createServerFn({ method: "POST" })
 
 /** The pre-send checklist's link check: each web link in the saved draft, opened. */
 export const checkLinksFn = createServerFn({ method: "POST" })
-	.middleware([orgMiddleware])
+	.middleware([can("broadcasts:edit")])
 	.validator(z.object({ id: z.string() }))
 	.handler(({ data, context }) =>
 		call(async () => {
